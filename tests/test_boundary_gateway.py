@@ -260,6 +260,8 @@ def test_planner_disables_reasoning_and_caps_json_generation(monkeypatch):
     assert result == {"operation": "respond", "params": {"text": "Ready"}}
     assert seen["body"]["think"] is False
     assert seen["body"]["options"]["num_predict"] == 256
+    assert seen["body"]["format"]["type"] == "object"
+    assert len(seen["body"]["format"]["oneOf"]) == 5
 
 
 def test_gateway_kill_switch_after_external_approval_prevents_browser_dispatch(tmp_path):

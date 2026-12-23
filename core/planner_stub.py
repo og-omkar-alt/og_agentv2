@@ -18,11 +18,40 @@ user explicitly asks to remember something. It will still require a separate hum
 Do not output tool names, effects,
 schemas, executable code, or additional fields."""
 
+PLANNER_FORMAT = {
+    "type": "object",
+    "oneOf": [
+        {"properties": {"operation": {"const": "respond"}, "params": {
+            "type": "object", "properties": {"text": {"type": "string", "maxLength": 2048}},
+            "required": ["text"], "additionalProperties": False}},
+         "required": ["operation", "params"], "additionalProperties": False},
+        {"properties": {"operation": {"const": "find_local_file"}, "params": {
+            "type": "object", "properties": {"query": {"type": "string", "maxLength": 256},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20}},
+            "required": ["query", "limit"], "additionalProperties": False}},
+         "required": ["operation", "params"], "additionalProperties": False},
+        {"properties": {"operation": {"const": "web_gmail.search"}, "params": {
+            "type": "object", "properties": {"query": {"type": "string", "maxLength": 140},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
+            "required": ["query", "limit"], "additionalProperties": False}},
+         "required": ["operation", "params"], "additionalProperties": False},
+        {"properties": {"operation": {"const": "web_whatsapp.draft"}, "params": {
+            "type": "object", "properties": {"recipient": {"type": "string", "minLength": 1, "maxLength": 60},
+                "message": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "required": ["recipient", "message"], "additionalProperties": False}},
+         "required": ["operation", "params"], "additionalProperties": False},
+        {"properties": {"operation": {"const": "memory.approve_entry"}, "params": {
+            "type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 500}},
+            "required": ["text"], "additionalProperties": False}},
+         "required": ["operation", "params"], "additionalProperties": False},
+    ],
+}
+
 
 def plan(request: str, endpoint: str, model: str, memory: list[dict[str, str]] | None = None,
          timeout: float = 60.0) -> dict[str, object]:
     url = endpoint.rstrip("/") + "/api/chat"
-    body = json.dumps({"model": model, "stream": False, "format": "json", "think": False,
+    body = json.dumps({"model": model, "stream": False, "format": PLANNER_FORMAT, "think": False,
         "options": {"num_predict": 256}, "keep_alive": "2m",
         "messages": [{"role": "system", "content": SYSTEM},
                      {"role": "user", "content": json.dumps({"request": request, "approved_memory": memory or []})}]}).encode()
@@ -54,6 +83,14 @@ def _safe_error_code(exc: Exception) -> str:
     if isinstance(exc, json.JSONDecodeError):
         return f"invalid_json_response line={exc.lineno} column={exc.colno}"
     if isinstance(exc, ValueError):
+        known = {
+            "planner response invalid or oversized": "invalid_response_content",
+            "planner returned invalid intent shape": "invalid_intent_shape",
+            "planner returned unsupported operation": "unsupported_planner_operation",
+            "planner returned invalid parameters": "invalid_params_object",
+        }
+        if str(exc) in known:
+            return known[str(exc)]
         return "invalid_planner_response"
     return f"planner_internal_error type={type(exc).__name__}"
 
