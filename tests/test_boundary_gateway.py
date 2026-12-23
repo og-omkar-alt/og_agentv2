@@ -216,7 +216,8 @@ def test_extension_and_llm_router_have_no_send_or_direct_browser_dispatch_paths(
     extension = (PROJECT_ROOT / "extensions" / "browser_bridge" / "whatsapp_content.js").read_text(encoding="utf-8")
     assert "whatsapp.send" not in extension and "KeyboardEvent" not in extension and "keydown" not in extension
     assert "expectedChatId" in extension and "info?.chat_id === expectedChatId" in extension
-    assert "expectedSnippet" in extension and "info?.last_message_snippet === String(expectedSnippet" in extension
+    assert "namedRows.length === 1" in extension
+    assert "info?.last_message_snippet === String(expectedSnippet" in extension
     router = (PROJECT_ROOT / "core" / "llm_router.py").read_text(encoding="utf-8")
     assert ".draft_whatsapp_web(" not in router
     assert ".search_gmail_web(" not in router
@@ -293,4 +294,65 @@ def test_dom_target_change_after_confirmation_aborts_without_retargeting(tmp_pat
     result = gw.execute_draft_plan("Nimish", "Hello", original_prompt="Tell Nimish hello")
     assert prompts and not result["ok"]
     assert "TOCTOU" in result["results"]["message"]
+
+
+def test_whatsapp_unique_exact_name_survives_preview_and_row_id_change(tmp_path):
+    class RefreshingTransport(FakeTransport):
+        def __init__(self):
+            super().__init__()
+            self.search_count = 0
+
+        def send_command(self, command, params, timeout_sec=12):
+            self.commands.append((command, dict(params)))
+            if command == "whatsapp.search_chats":
+                self.search_count += 1
+                if self.search_count == 1:
+                    return {"ok": True, "chats": [{"chat_id": "wa_row_2_old", "display_name": "Reddy BMS",
+                        "last_message_snippet": "older preview"}]}
+                return {"ok": True, "chats": [{"chat_id": "wa_row_0_new", "display_name": "Reddy BMS",
+                    "last_message_snippet": "new incoming message"}]}
+            if command == "whatsapp.fill_draft":
+                return {"ok": True, "draft_filled": True, "active_chat": "Reddy BMS"}
+            return {"ok": True}
+
+    gw, _, prompts, _ = make_browser_gateway(tmp_path)
+    transport = RefreshingTransport()
+    gw._browser._bridge._transport = transport
+    result = gw.execute_draft_plan("Reddy BMS", "hi", original_prompt="send hi to Reddy BMS on whatsapp")
+    assert result["ok"]
+    assert len(prompts) == 1 and "new incoming message" in prompts[0]
+    fill = next(params for command, params in transport.commands if command == "whatsapp.fill_draft")
+    assert fill["expected_snippet"] == "new incoming message"
+
+
+def test_whatsapp_duplicate_name_still_requires_same_binding(tmp_path):
+    class DuplicatesThenChanged(FakeTransport):
+        def __init__(self):
+            super().__init__()
+            self.search_count = 0
+
+        def send_command(self, command, params, timeout_sec=12):
+            self.commands.append((command, dict(params)))
+            if command == "whatsapp.search_chats":
+                self.search_count += 1
+                if self.search_count == 1:
+                    return {"ok": True, "chats": [
+                        {"chat_id": "wa:1", "display_name": "Reddy BMS", "last_message_snippet": "one"},
+                        {"chat_id": "wa:2", "display_name": "Reddy BMS", "last_message_snippet": "two"}]}
+                return {"ok": True, "chats": [
+                    {"chat_id": "wa:new1", "display_name": "Reddy BMS", "last_message_snippet": "updated one"},
+                    {"chat_id": "wa:new2", "display_name": "Reddy BMS", "last_message_snippet": "updated two"}]}
+            return {"ok": True, "draft_filled": True, "active_chat": "Reddy BMS"}
+
+    transport = DuplicatesThenChanged()
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext(process_name="code.exe", window_title="Chrome"))
+    policy = PolicyEngine(cfg, audit, privacy, confirm_callback=lambda *_: True)
+    bridge = BrowserBridgeSkill(policy, BrowserBridgeSettings(enabled=True), transport,
+        disambiguate_callback=lambda _alias, choices: choices[0])
+    gw = BoundaryGateway(tmp_path, audit, browser_driver=BrowserGatewayDriver(bridge), policy=policy)
+    result = gw.execute_draft_plan("Reddy BMS", "hi", original_prompt="send hi to Reddy BMS on whatsapp")
+    assert not result["ok"] and "Destination changed" in result["results"]["message"]
+    assert not any(command == "whatsapp.fill_draft" for command, _ in transport.commands)
 

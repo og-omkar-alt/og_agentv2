@@ -222,7 +222,10 @@
     const snippet = rawText.startsWith(displayName)
       ? rawText.slice(displayName.length).trim().slice(0, 140)
       : rawText.slice(0, 140);
-    const fingerprintInput = `${displayName.toLowerCase()}\n${snippet.toLowerCase()}`;
+    // Keep the row token stable when a new message changes the preview. The
+    // position still distinguishes same-name rows within this search snapshot;
+    // duplicate names also require the preview match at dispatch time below.
+    const fingerprintInput = displayName.toLowerCase();
     let fingerprint = 2166136261;
     for (let i = 0; i < fingerprintInput.length; i++) {
       fingerprint ^= fingerprintInput.charCodeAt(i);
@@ -332,15 +335,24 @@
 
     const rows = await pollForSearchRows(2500);
     let targetRow = null;
+    const namedRows = [];
     for (const row of rows) {
       const titleEl = queryFirst(SELECTORS.chatTitle, row);
       const dn = (titleEl?.getAttribute("title") || titleEl?.textContent || "").trim();
       const info = extractRowInfo(row, rows.indexOf(row));
-      if (dn.toLowerCase() === targetName.toLowerCase() && info?.chat_id === expectedChatId &&
-          info?.last_message_snippet === String(expectedSnippet || "")) {
-        targetRow = row;
-        break;
+      if (dn.toLowerCase() === targetName.toLowerCase()) {
+        namedRows.push({ row, info });
       }
+    }
+    if (namedRows.length === 1) {
+      // A unique exact display name remains unambiguous if its preview changed.
+      targetRow = namedRows[0].row;
+    } else {
+      // Duplicate names stay fail-closed unless both the row token and preview
+      // still identify the originally reviewed row.
+      const exact = namedRows.find(({ info }) => info?.chat_id === expectedChatId &&
+        info?.last_message_snippet === String(expectedSnippet || ""));
+      if (exact) targetRow = exact.row;
     }
     if (!targetRow) {
       return { ok: false, error: `DOM TOCTOU abort: selected chat '${targetName}' changed or is no longer present.` };

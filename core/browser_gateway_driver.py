@@ -63,10 +63,16 @@ class BrowserGatewayDriver:
         origin = ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT
         tier = ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM
         fresh = self._bridge.search_whatsapp_chats(bound.alias, origin=origin, tier=tier)
-        if not fresh.ok or not any(c.chat_id == bound.chat.chat_id and c.display_name == bound.chat.display_name for c in fresh.chats):
+        fresh_named = [c for c in fresh.chats
+                       if c.display_name.casefold() == bound.chat.display_name.casefold()]
+        same_binding = next((c for c in fresh_named if c.chat_id == bound.chat.chat_id), None)
+        # WhatsApp's preview and list position can change while the user is
+        # reviewing the confirmation. A unique exact-name result is still the
+        # same unambiguous destination; duplicate names require the old binding.
+        if not fresh.ok or (same_binding is None and len(fresh_named) != 1):
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
                 "Destination changed after lookup. Aborted; search and confirm again.", chats=fresh.chats)
-        chat = bound.chat
+        chat = same_binding or fresh_named[0]
         snippet = chat.last_message_snippet or "(no preview)"
         envelope = (
             "External WhatsApp draft; this fills the compose box and never sends.\n"
