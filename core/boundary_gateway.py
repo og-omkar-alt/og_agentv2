@@ -259,11 +259,13 @@ class BoundaryGateway:
         schema = self._schemas[operation]
         validated = schema.validate(params)
         started = time.perf_counter()
+        operation_ok = False
         try:
             if schema.driver == "local_file" and schema.effects == ("read_only_local",):
                 self._checkpoint("before_dispatch")
                 result = self.__file_driver.search(str(validated["query"]), int(validated["limit"]))
                 decision, reason = "ALLOW", "gateway validated read-only local operation"
+                operation_ok = True
             elif schema.driver == "browser_bridge" and self._browser is not None:
                 if operation == "web_whatsapp.search_chats" and schema.effects == ("read_only_web",):
                     self._checkpoint("before_dispatch")
@@ -285,11 +287,13 @@ class BoundaryGateway:
                             self._bound.pop(oldest, None)
                             self._bound_created.pop(oldest, None)
                         result, decision, reason = {"bound_id": bound_id, "chat": bound.chat.__dict__}, res.decision, res.message
+                    operation_ok = bool(res.ok and bound is not None)
                 elif operation == "web_gmail.search" and schema.effects == ("read_only_web",):
                     self._checkpoint("before_dispatch")
                     res = self._browser.search_gmail(str(validated["query"]), int(validated["limit"]), used_llm)
                     result = {"message": res.message, "mail_messages": [m.__dict__ for m in res.mail_messages]}
                     decision, reason = res.decision, res.message
+                    operation_ok = res.ok
                 elif operation == "web_whatsapp.fill_draft" and schema.effects == ("external_send",):
                     bound = self._bound.pop(str(validated["bound_id"]), None)
                     created = self._bound_created.pop(str(validated["bound_id"]), None)
@@ -298,21 +302,24 @@ class BoundaryGateway:
                     res = self._browser.fill_draft(bound, str(validated["message"]), provenance,
                         consumed_untrusted_data, used_llm, before_dispatch=lambda: self._checkpoint("before_dispatch"))
                     result, decision, reason = {"message": res.message}, res.decision, res.message
+                    operation_ok = res.ok
                 else:
                     raise PermissionError("operation/effect mismatch")
             elif schema.driver == "memory" and schema.effects == ("file_write",):
                 entry = self.approve_memory_entry(str(validated["text"]), original_prompt)
                 result, decision, reason = entry, "ALLOW_USER", "Memory entry saved after explicit approval"
+                operation_ok = True
             else:
                 raise PermissionError("unsupported driver/effect")
         except Exception as exc:
             result, decision, reason = [], "DENY_POLICY", str(exc)
+            operation_ok = False
         target = str(validated.get("query", validated.get("alias", "")))
         self._audit.log(AuditRecord(AuditRecord.now_iso(), "planner_process", schema.driver, operation,
                                     0, schema.effects[0], "ask" if schema.effects[0] == "external_send" else "safe", decision, reason,
                                     target[:240], consumed_untrusted_data,
                                     int((time.perf_counter()-started)*1000)))
-        return {"ok": decision in ("ALLOW", "ALLOW_USER"), "decision": decision, "results": result}
+        return {"ok": operation_ok, "decision": decision, "results": result}
 
     def execute_draft_plan(self, alias: str, message: str, *, original_prompt: str,
                            consumed_untrusted_data: bool = False, provenance: str = "direct user request") -> dict[str, object]:
@@ -321,7 +328,11 @@ class BoundaryGateway:
                              original_prompt=original_prompt, used_llm=True)
         if not found["ok"]:
             return found
-        bound_id = found["results"]["bound_id"]
+        results = found.get("results")
+        bound_id = results.get("bound_id") if isinstance(results, dict) else None
+        if not isinstance(bound_id, str) or not bound_id:
+            return {"ok": False, "decision": "DENY_POLICY",
+                    "results": {"message": "WhatsApp search returned no gateway chat binding; no draft was attempted."}}
         return self.execute({"operation": "web_whatsapp.fill_draft", "params": {"bound_id": bound_id, "message": message}},
                             original_prompt=original_prompt, used_llm=True,
                             consumed_untrusted_data=consumed_untrusted_data, provenance=provenance)

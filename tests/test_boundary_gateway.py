@@ -218,6 +218,10 @@ def test_extension_and_llm_router_have_no_send_or_direct_browser_dispatch_paths(
     assert "expectedChatId" in extension and "info?.chat_id === expectedChatId" in extension
     assert "namedRows.length === 1" in extension
     assert "info?.last_message_snippet === String(expectedSnippet" in extension
+    assert "function replyToAsyncOperation" in extension
+    background = (PROJECT_ROOT / "extensions" / "browser_bridge" / "background.js").read_text(encoding="utf-8")
+    assert "function boundedPromise" in background
+    assert "Browser content script did not respond within 28s." in background
     router = (PROJECT_ROOT / "core" / "llm_router.py").read_text(encoding="utf-8")
     assert ".draft_whatsapp_web(" not in router
     assert ".search_gmail_web(" not in router
@@ -294,6 +298,31 @@ def test_dom_target_change_after_confirmation_aborts_without_retargeting(tmp_pat
     result = gw.execute_draft_plan("Nimish", "Hello", original_prompt="Tell Nimish hello")
     assert prompts and not result["ok"]
     assert "TOCTOU" in result["results"]["message"]
+
+
+def test_whatsapp_search_timeout_never_becomes_missing_bound_id(tmp_path):
+    class TimeoutSearchTransport(FakeTransport):
+        def send_command(self, command, params, timeout_sec=12):
+            self.commands.append((command, dict(params)))
+            if command == "whatsapp.search_chats":
+                return {"ok": False, "error": "Browser bridge timed out after 35s."}
+            return {"ok": True, "draft_filled": True}
+
+    gw, _, _, _ = make_browser_gateway(tmp_path)
+    transport = TimeoutSearchTransport()
+    gw._browser._bridge._transport = transport
+    result = gw.execute_draft_plan("Reddy BMS", "hi", original_prompt="send hi to Reddy BMS on whatsapp")
+    assert not result["ok"]
+    assert "timed out after 35s" in result["results"]["message"]
+    assert not any(command == "whatsapp.fill_draft" for command, _ in transport.commands)
+
+
+def test_successful_whatsapp_search_without_token_fails_closed(tmp_path, monkeypatch):
+    gw, _, _, _ = make_browser_gateway(tmp_path)
+    monkeypatch.setattr(gw, "execute", lambda *_a, **_k: {"ok": True, "decision": "ALLOW", "results": {"chats": []}})
+    result = gw.execute_draft_plan("Reddy BMS", "hi", original_prompt="send hi to Reddy BMS on whatsapp")
+    assert not result["ok"]
+    assert "no gateway chat binding" in result["results"]["message"]
 
 
 def test_whatsapp_unique_exact_name_survives_preview_and_row_id_change(tmp_path):

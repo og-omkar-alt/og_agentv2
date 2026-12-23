@@ -968,41 +968,47 @@
     };
   }
 
+  function replyToAsyncOperation(sendResponse, operation) {
+    Promise.resolve().then(operation).then(
+      (result) => sendResponse(result),
+      (error) => sendResponse({
+        ok: false,
+        error: `WhatsApp operation failed: ${String(error?.message || error || "unknown error").slice(0, 240)}`,
+      }),
+    );
+    return true;
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return false;
     if (msg.cmd === "whatsapp.search_chats") {
-      searchChats(msg.params?.query, msg.params?.limit).then(sendResponse);
-      return true;
+      return replyToAsyncOperation(sendResponse, () => searchChats(msg.params?.query, msg.params?.limit));
     }
     if (msg.cmd === "whatsapp.fill_draft") {
-      fillDraft(msg.params?.chat_id, msg.params?.search_alias, msg.params?.expected_display_name,
-        msg.params?.expected_snippet, msg.params?.message).then(sendResponse);
-      return true;
+      return replyToAsyncOperation(sendResponse, () => fillDraft(msg.params?.chat_id,
+        msg.params?.search_alias, msg.params?.expected_display_name,
+        msg.params?.expected_snippet, msg.params?.message));
     }
     if (msg.cmd === "whatsapp.list_group_media") {
-      listGroupMedia(msg.params?.group_name, msg.params?.search_hint).then(sendResponse);
-      return true;
+      return replyToAsyncOperation(sendResponse, () => listGroupMedia(msg.params?.group_name, msg.params?.search_hint));
     }
     if (msg.cmd === "whatsapp.download_group_media_item") {
-      downloadGroupMediaItem(
+      return replyToAsyncOperation(sendResponse, () => downloadGroupMediaItem(
         msg.params?.group_name,
         msg.params?.item_id,
         msg.params?.expected_filename
-      ).then(sendResponse);
-      return true;
+      ));
     }
     if (msg.cmd === "whatsapp.download_group_media") {
-      downloadGroupMedia(
+      return replyToAsyncOperation(sendResponse, () => downloadGroupMedia(
         msg.params?.group_name,
         msg.params?.query,
         msg.params?.expected_exts,
         msg.params?.sender_filter
-      ).then(sendResponse);
-      return true;
+      ));
     }
     if (msg.cmd === "whatsapp.attach_file_draft") {
-      attachFileDraft(msg.params || {}).then(sendResponse);
-      return true;
+      return replyToAsyncOperation(sendResponse, () => attachFileDraft(msg.params || {}));
     }
     sendResponse({ ok: false, error: `Unsupported WhatsApp content command: ${String(msg.cmd)}` });
     return false;

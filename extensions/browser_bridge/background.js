@@ -108,12 +108,29 @@ function scriptFileForCommand(cmd) {
   return null;
 }
 
+function boundedPromise(promise, timeoutMs, errorMessage) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(errorMessage)), timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 async function sendToTabWithRetry(tabId, message, maxAttempts = 6, delayMs = 250) {
   let lastErr = null;
   let injectedOnce = false;
+  // Leave margin under the daemon's 35-second Native Messaging timeout so a
+  // stuck content script returns a useful error instead of looking like a
+  // missing gateway binding.
+  const deadline = Date.now() + 28000;
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      const resp = await chrome.tabs.sendMessage(tabId, message);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const resp = await boundedPromise(chrome.tabs.sendMessage(tabId, message), remaining,
+        "Browser content script did not respond within 28s.");
       if (resp) return resp;
     } catch (err) {
       lastErr = err;
@@ -123,10 +140,11 @@ async function sendToTabWithRetry(tabId, message, maxAttempts = 6, delayMs = 250
         if (scriptFile) {
           injectedOnce = true;
           try {
-            await chrome.scripting.executeScript({
+            await boundedPromise(chrome.scripting.executeScript({
               target: { tabId },
               files: [scriptFile],
-            });
+            }), Math.max(1, Math.min(3000, deadline - Date.now())),
+            "Browser content script injection timed out.");
             await sleep(250);
             continue;
           } catch (injErr) {
@@ -136,6 +154,9 @@ async function sendToTabWithRetry(tabId, message, maxAttempts = 6, delayMs = 250
       }
     }
     await sleep(delayMs);
+  }
+  if (Date.now() >= deadline) {
+    return { ok: false, error: "Browser content script did not respond within 28s." };
   }
   return { ok: false, error: lastErr ? String(lastErr) : "No response from tab." };
 }
