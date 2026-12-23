@@ -60,7 +60,7 @@ llm_router:
   endpoint: "http://127.0.0.1:11434"
   model: "qwen3:4b"
   keep_alive: "2m"
-  timeout_sec: 25.0
+  timeout_sec: 60.0
   min_free_vram_mb: 2000
   allow_cpu_fallback_if_no_gpu: true
   max_prompt_chars: 1200

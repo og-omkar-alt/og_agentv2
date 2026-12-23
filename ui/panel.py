@@ -208,7 +208,7 @@ class AgentTrayPanel(QWidget):
         l_title.setProperty("class", "SectionTitle")
         l_hdr.addWidget(l_title)
         l_hdr.addStretch()
-        self._llm_badge = QLabel("qwen3:4b · 30s")
+        self._llm_badge = QLabel("qwen3:4b · 70s")
         self._llm_badge.setProperty("class", "Badge")
         l_hdr.addWidget(self._llm_badge)
         l_lay.addLayout(l_hdr)
@@ -587,7 +587,7 @@ class AgentTrayPanel(QWidget):
             self._index_btn.setEnabled(st.master_enabled and not snap.is_indexing)
             self._ask_btn.setEnabled(st.master_enabled and not snap.llm_busy)
             self._llm_badge.setText(
-                f"{snap.llm_model} · BUSY" if snap.llm_busy else f"{snap.llm_model} · 30s"
+                f"{snap.llm_model} · BUSY" if snap.llm_busy else f"{snap.llm_model} · 70s"
             )
             if snap.missing_deps:
                 self._deps_lbl.setText(

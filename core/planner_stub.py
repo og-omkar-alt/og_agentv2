@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 SYSTEM = """Return one JSON object only. Supported operations are respond, find_local_file, web_gmail.search, web_whatsapp.draft, memory.approve_entry.
 Schema: respond params {text:string}; find_local_file params {query:string,limit:integer};
@@ -19,7 +20,7 @@ schemas, executable code, or additional fields."""
 
 
 def plan(request: str, endpoint: str, model: str, memory: list[dict[str, str]] | None = None,
-         timeout: float = 25.0) -> dict[str, object]:
+         timeout: float = 60.0) -> dict[str, object]:
     url = endpoint.rstrip("/") + "/api/chat"
     body = json.dumps({"model": model, "stream": False, "format": "json", "keep_alive": "2m",
         "messages": [{"role": "system", "content": SYSTEM},
@@ -40,6 +41,22 @@ def plan(request: str, endpoint: str, model: str, memory: list[dict[str, str]] |
     return result
 
 
+def _safe_error_code(exc: Exception) -> str:
+    """Return a concise diagnostic without echoing prompts or model output."""
+    if isinstance(exc, HTTPError):
+        return f"ollama_http_error status={exc.code}"
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        return f"ollama_connection_error reason={type(reason).__name__}"
+    if isinstance(exc, TimeoutError):
+        return "ollama_request_timeout"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"invalid_json_response line={exc.lineno} column={exc.colno}"
+    if isinstance(exc, ValueError):
+        return "invalid_planner_response"
+    return f"planner_internal_error type={type(exc).__name__}"
+
+
 def main() -> int:
     try:
         msg = json.loads(sys.stdin.readline())
@@ -47,9 +64,11 @@ def main() -> int:
             return 2
         endpoint = os.environ.get("LOCAL_OS_AGENT_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
         model = os.environ.get("LOCAL_OS_AGENT_OLLAMA_MODEL", "qwen3:4b")
-        sys.stdout.write(json.dumps(plan(msg["request"], endpoint, model, msg["memory"]), separators=(",", ":")))
+        timeout = float(os.environ.get("LOCAL_OS_AGENT_OLLAMA_TIMEOUT", "60"))
+        sys.stdout.write(json.dumps(plan(msg["request"], endpoint, model, msg["memory"], timeout), separators=(",", ":")))
         return 0
-    except Exception:
+    except Exception as exc:
+        print(_safe_error_code(exc), file=sys.stderr, flush=True)
         return 2
 
 

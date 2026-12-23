@@ -143,7 +143,7 @@ class _LocalFileDriver:
 class BoundaryGateway:
     """The sole planned-intent entry point and the only owner of driver objects."""
     def __init__(self, root: str | Path, audit: AuditStore, kill_switch: KillSwitch | None = None,
-                 checkpoint_hook: Callable[[str], None] | None = None, planner_timeout: float = 30.0,
+                 checkpoint_hook: Callable[[str], None] | None = None, planner_timeout: float = 70.0,
                  browser_driver: BrowserGatewayDriver | None = None, policy=None,
                  memory_path: str | Path | None = None,
                  planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b"):
@@ -183,10 +183,11 @@ class BoundaryGateway:
         if not isinstance(request, str) or len(request) > 4096:
             raise ValueError("invalid user request")
         proc = subprocess.Popen([sys.executable, "-m", "core.planner_stub"], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 cwd=str(Path(__file__).resolve().parents[1]), env=self._planner_environment())
         try:
-            out, _ = proc.communicate(json.dumps({"request": request, "memory": self._memory.list()[-20:]}), timeout=self._planner_timeout)
+            out, child_error = proc.communicate(
+                json.dumps({"request": request, "memory": self._memory.list()[-20:]}), timeout=self._planner_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             try:
@@ -195,7 +196,9 @@ class BoundaryGateway:
                 pass
             raise TimeoutError("planner timed out")
         if proc.returncode != 0:
-            raise RuntimeError("planner process failed")
+            detail = (child_error or "").strip().splitlines()[-1:]
+            suffix = f": {detail[0][:160]}" if detail else ""
+            raise RuntimeError(f"planner process failed{suffix}")
         return self._decode_planner_message(out)
 
     def _planner_environment(self) -> dict[str, str]:
@@ -205,6 +208,7 @@ class BoundaryGateway:
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
         env["LOCAL_OS_AGENT_OLLAMA_ENDPOINT"] = self._planner_endpoint
         env["LOCAL_OS_AGENT_OLLAMA_MODEL"] = self._planner_model
+        env["LOCAL_OS_AGENT_OLLAMA_TIMEOUT"] = str(max(1.0, self._planner_timeout - 5.0))
         return env
 
     @staticmethod

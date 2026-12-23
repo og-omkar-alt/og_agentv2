@@ -130,6 +130,7 @@ class AgentDaemon:
             browser_driver=BrowserGatewayDriver(self.browser_bridge), policy=self.policy,
             memory_path=Path(self.settings.data_dir) / "approved_memory.json",
             planner_endpoint=self.settings.llm_router.endpoint, planner_model=self.settings.llm_router.model,
+            planner_timeout=self.settings.llm_router.timeout_sec + 10.0,
         )
         self.llm_router = LocalLLMRouter(
             settings=self.settings.llm_router,
