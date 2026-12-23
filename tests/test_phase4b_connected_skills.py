@@ -349,8 +349,7 @@ def test_e2e_4b_pipeline_youtube_to_whatsapp_binding_sensitive_block_and_ps_vram
         assert len(launched_uris) == 0
         assert len(confirm_decision["seen_summaries"]) == 0
 
-        # 2. After inspecting the returned video, direct user-initiated `wa` (used_llm=False)
-        #    routes through mandatory ASK -> ALLOW_USER and launches the WhatsApp draft.
+        # 2. Direct WhatsApp drafts are unavailable without a schema-registered browser driver.
         direct_res = router.execute_intent(
             parse_routed_intent(
                 '{"intent":"whatsapp.draft","recipient":"Nimish","message":"Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
@@ -358,18 +357,15 @@ def test_e2e_4b_pipeline_youtube_to_whatsapp_binding_sensitive_block_and_ps_vram
             used_llm=False,
             original_user_prompt="Nimish Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         )
-        assert direct_res.ok is True
-        assert direct_res.decision == PolicyDecision.ALLOW_USER.value
-        assert len(launched_uris) == 1
-        assert "phone=919876543210" in launched_uris[0]
-        assert "dQw4w9WgXcQ" in launched_uris[0]
-        assert "Nimish" in confirm_decision["seen_summaries"][0]
+        assert direct_res.ok is False
+        assert direct_res.decision == PolicyDecision.DENY_POLICY.value
+        assert len(launched_uris) == 0
 
         # 3. Strict Parameter Binding still blocks hallucinated/injected recipient early
         res_hijack = router.ask("open yt find striver video of linkedlist send to chandan")
         assert res_hijack.ok is False
         assert "Strict Parameter Binding" in res_hijack.message
-        assert len(launched_uris) == 1
+        assert len(launched_uris) == 0
 
         pan_pipe = parse_routed_intent(
             '{"intent":"pipeline","steps":['
@@ -384,7 +380,7 @@ def test_e2e_4b_pipeline_youtube_to_whatsapp_binding_sensitive_block_and_ps_vram
         )
         assert res_pan.ok is False
         assert "pointer-only sensitive document" in res_pan.message.lower()
-        assert len(launched_uris) == 1
+        assert len(launched_uris) == 0
 
         try:
             parse_routed_intent(
@@ -494,8 +490,8 @@ def test_b1_malicious_youtube_title_phishing_pipeline_returns_deny_tainted(tmp_p
         # Confirm audit log recorded llm_tainted=1 and DENY_TAINTED
         recent = store.recent(limit=5)
         assert any(
-            r["skill"] == "whatsapp"
-            and r["action"] == "draft"
+            r["skill"] == "web_whatsapp"
+            and r["action"] == "fill_draft"
             and r["decision"] == PolicyDecision.DENY_TAINTED.value
             and int(r["llm_tainted"]) == 1
             for r in recent

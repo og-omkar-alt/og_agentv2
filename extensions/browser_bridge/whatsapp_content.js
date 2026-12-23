@@ -222,8 +222,14 @@
     const snippet = rawText.startsWith(displayName)
       ? rawText.slice(displayName.length).trim().slice(0, 140)
       : rawText.slice(0, 140);
+    const fingerprintInput = `${displayName.toLowerCase()}\n${snippet.toLowerCase()}`;
+    let fingerprint = 2166136261;
+    for (let i = 0; i < fingerprintInput.length; i++) {
+      fingerprint ^= fingerprintInput.charCodeAt(i);
+      fingerprint = Math.imul(fingerprint, 16777619) >>> 0;
+    }
     return {
-      chat_id: `wa_row_${idx}_${displayName.slice(0, 40)}`,
+      chat_id: `wa_row_${idx}_${fingerprint.toString(16)}`,
       display_name: displayName.slice(0, 80),
       last_message_snippet: snippet,
     };
@@ -289,12 +295,10 @@
 
       const rows = await pollForSearchRows(2500);
       const chats = [];
-      const seen = new Set();
       const capped = Math.max(1, Math.min(Number(limit) || 6, 8));
       for (let i = 0; i < rows.length && chats.length < capped; i++) {
         const info = extractRowInfo(rows[i], i);
-        if (info && !seen.has(info.display_name.toLowerCase())) {
-          seen.add(info.display_name.toLowerCase());
+        if (info && !chats.some((c) => c.chat_id === info.chat_id)) {
           chats.push(info);
         }
       }
@@ -307,11 +311,13 @@
     }
   }
 
-  async function fillDraft(expectedDisplayName, message) {
+  async function fillDraft(chatId, searchAlias, expectedDisplayName, expectedSnippet, message) {
+    const expectedChatId = String(chatId || "").trim();
+    const searchQuery = String(searchAlias || "").trim();
     const targetName = String(expectedDisplayName || "").trim();
     const draftText = String(message || "").slice(0, 1000);
-    if (!targetName || !draftText) {
-      return { ok: false, error: "Missing expected_display_name or draft message." };
+    if (!expectedChatId || !searchQuery || !targetName || !draftText) {
+      return { ok: false, error: "Missing selected chat identity, search alias, expected display name, or draft." };
     }
 
     const readyState = await waitForWhatsAppReady(15000);
@@ -322,20 +328,22 @@
     if (!box) {
       return { ok: false, error: "WhatsApp Web search box not found." };
     }
-    setEditableText(box, targetName);
+    setEditableText(box, searchQuery);
 
     const rows = await pollForSearchRows(2500);
     let targetRow = null;
     for (const row of rows) {
       const titleEl = queryFirst(SELECTORS.chatTitle, row);
       const dn = (titleEl?.getAttribute("title") || titleEl?.textContent || "").trim();
-      if (dn.toLowerCase() === targetName.toLowerCase()) {
+      const info = extractRowInfo(row, rows.indexOf(row));
+      if (dn.toLowerCase() === targetName.toLowerCase() && info?.chat_id === expectedChatId &&
+          info?.last_message_snippet === String(expectedSnippet || "")) {
         targetRow = row;
         break;
       }
     }
     if (!targetRow) {
-      return { ok: false, error: `Exact chat '${targetName}' not found in WhatsApp Web sidebar.` };
+      return { ok: false, error: `DOM TOCTOU abort: selected chat '${targetName}' changed or is no longer present.` };
     }
 
     clickChatRow(targetRow);
@@ -955,7 +963,8 @@
       return true;
     }
     if (msg.cmd === "whatsapp.fill_draft") {
-      fillDraft(msg.params?.expected_display_name, msg.params?.message).then(sendResponse);
+      fillDraft(msg.params?.chat_id, msg.params?.search_alias, msg.params?.expected_display_name,
+        msg.params?.expected_snippet, msg.params?.message).then(sendResponse);
       return true;
     }
     if (msg.cmd === "whatsapp.list_group_media") {

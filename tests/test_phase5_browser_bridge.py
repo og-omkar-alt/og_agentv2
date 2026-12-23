@@ -14,6 +14,8 @@ from core.config_loader import (
     WorkflowSettings,
     load_policies,
 )
+from core.boundary_gateway import BoundaryGateway
+from core.browser_gateway_driver import BrowserGatewayDriver
 from core.file_index import LocalFileIndex
 from core.llm_router import LocalLLMRouter, VRAMStatus
 from core.models import (
@@ -333,14 +335,10 @@ def test_whatsapp_web_multi_nimish_disambiguation_binding_ask_floor_and_taint_pa
 
         # 4. Headless / no disambiguation callback -> fails closed on multiple matches!
         bridge.set_disambiguate_callback(None)
-        res_no_cb = bridge.draft_whatsapp_web(
-            recipient_alias="Nimish",
-            message="hi",
-            original_user_prompt="tell nimish hi",
-            used_llm=True,
-        )
-        assert res_no_cb.ok is False
-        assert res_no_cb.decision == PolicyDecision.DENY_USER.value
+        gateway = BoundaryGateway(tmp_path, store, browser_driver=BrowserGatewayDriver(bridge), policy=policy)
+        res_no_cb = gateway.execute_draft_plan("Nimish", "hi", original_prompt="tell nimish hi")
+        assert res_no_cb["ok"] is False
+        assert res_no_cb["decision"] == PolicyDecision.DENY_USER.value
     finally:
         finder.stop()
         ka.stop()

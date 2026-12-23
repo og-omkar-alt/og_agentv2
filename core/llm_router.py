@@ -28,7 +28,10 @@ from skills.local_finder import LocalFinderSkill
 from skills.mail_reader import MailMessage, ReadOnlyMailSkill
 from skills.permission_supervisor import PermissionSupervisorSkill
 from skills.whatsapp_bridge import WhatsAppBridgeSkill, verify_recipient_in_user_prompt
-from skills.browser_bridge import BrowserBridgeSkill
+from skills.browser_bridge import BrowserBridgeSkill, verify_alias_in_user_prompt
+from core.boundary_gateway import BoundaryGateway
+from core.browser_gateway_driver import BrowserGatewayDriver
+from core.paths import PROJECT_ROOT
 from skills.youtube_search import YouTubeSearchSkill, YouTubeVideo
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -639,6 +642,7 @@ class LocalLLMRouter:
         loaded_models_fn: Callable[[str], tuple[str, ...]] = probe_ollama_loaded_models,
         ollama_chat_fn: Callable[..., str] = _default_ollama_chat,
         now_fn: Callable[[], datetime] | None = None,
+        boundary_gateway: BoundaryGateway | None = None,
     ) -> None:
         self._settings = settings
         self._endpoint = validate_loopback_endpoint(settings.endpoint)
@@ -651,6 +655,11 @@ class LocalLLMRouter:
         self._mail = mail_reader or ReadOnlyMailSkill()
         self._whatsapp = whatsapp or WhatsAppBridgeSkill()
         self._browser_bridge = browser_bridge
+        self._ipc_planner = boundary_gateway is not None
+        self._boundary_gateway = boundary_gateway or BoundaryGateway(
+            PROJECT_ROOT, policy._audit, browser_driver=BrowserGatewayDriver(browser_bridge) if browser_bridge else None,
+            policy=policy, memory_path=PROJECT_ROOT / "data" / "approved_memory.json",
+        )
         self._vram_probe = vram_probe_fn
         self._loaded_models_fn = loaded_models_fn
         self._ollama_chat = ollama_chat_fn
@@ -699,61 +708,52 @@ class LocalLLMRouter:
             v = self._vram_probe()
             return None, v, "Prompt cannot be empty."
 
-        route_req = ActionRequest(
-            skill="llm_router",
-            action="route",
-            tier=ExecutionTier.TIER_3_LOCAL_LLM,
-            effect=EffectType.READ_ONLY_LOCAL,
-            origin=ActionOrigin.USER_DIRECT,
-            target_summary=f"Route via {self._settings.model}: {cleaned[:100]}",
-        )
-        route_pol = self._policy.evaluate(route_req)
-        if not route_pol.allowed:
-            v = self._vram_probe()
-            return None, v, f"[{route_pol.decision.value}] {route_pol.reason}"
+        # A caller-supplied Ollama function is a test/provider injection. The
+        # production path always uses the isolated gateway planner subprocess.
+        if not self._ipc_planner or self._ollama_chat is not _default_ollama_chat:
+            return self._route_prompt_injected(cleaned)
+        try:
+            plan = self._boundary_gateway.plan(cleaned)
+        except (URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
+            vram_status = self._vram_probe()
+            return None, vram_status, f"Local planner unavailable or rejected its output: {exc}"
+        except Exception as exc:
+            vram_status = self._vram_probe()
+            return None, vram_status, f"Planner failed: {exc}"
+        vram_status = self._vram_probe()
+        if plan["operation"] == "respond":
+            return RoutedIntent("response", {"text": plan["params"]["text"]}), vram_status, "OK"
+        if plan["operation"] == "find_local_file":
+            return RoutedIntent("gateway.find_local_file", dict(plan["params"])), vram_status, "OK"
+        if plan["operation"] == "web_whatsapp.draft":
+            return RoutedIntent("whatsapp.draft", dict(plan["params"])), vram_status, "OK"
+        if plan["operation"] == "web_gmail.search":
+            return RoutedIntent("gateway.web_gmail.search", dict(plan["params"])), vram_status, "OK"
+        if plan["operation"] == "memory.approve_entry":
+            return RoutedIntent("gateway.memory.approve_entry", dict(plan["params"])), vram_status, "OK"
+        return None, vram_status, "Planner operation was not registered."
 
+    def _route_prompt_injected(self, cleaned: str) -> tuple[RoutedIntent | None, VRAMStatus, str]:
         vram_ok, vram_status, vram_msg = self.check_vram_gate()
         if not vram_ok:
             return None, vram_status, vram_msg
-
         try:
-            raw_out = self._ollama_chat(
-                endpoint=self._endpoint,
-                model=self._settings.model,
-                keep_alive=self._settings.keep_alive,
-                system_prompt=_ROUTER_SYSTEM_PROMPT,
-                user_prompt=cleaned,
-                timeout_sec=self._settings.timeout_sec,
-                max_response_bytes=self._settings.max_response_bytes,
-                json_mode=True,
-            )
-        except (URLError, TimeoutError, OSError) as exc:
-            return None, vram_status, f"Local Ollama unreachable at {self._endpoint}: {exc}"
-        except Exception as exc:
-            return None, vram_status, f"Ollama call failed: {exc}"
-
-        try:
-            routed = parse_routed_intent(raw_out)
-            return routed, vram_status, "OK"
-        except json.JSONDecodeError:
-            # Clean 1-shot retry for truncated/malformed JSON before rejecting
+            raw = self._ollama_chat(endpoint=self._endpoint, model=self._settings.model,
+                keep_alive=self._settings.keep_alive, system_prompt=_ROUTER_SYSTEM_PROMPT,
+                user_prompt=cleaned, timeout_sec=self._settings.timeout_sec,
+                max_response_bytes=self._settings.max_response_bytes, json_mode=True)
             try:
-                retry_out = self._ollama_chat(
-                    endpoint=self._endpoint,
-                    model=self._settings.model,
-                    keep_alive=self._settings.keep_alive,
-                    system_prompt=_ROUTER_SYSTEM_PROMPT,
-                    user_prompt=f"{cleaned}\n\nReturn strictly valid RFC-8259 JSON only, no trailing text.",
+                routed = parse_routed_intent(raw)
+            except json.JSONDecodeError:
+                raw = self._ollama_chat(endpoint=self._endpoint, model=self._settings.model,
+                    keep_alive=self._settings.keep_alive, system_prompt=_ROUTER_SYSTEM_PROMPT,
+                    user_prompt=f"{cleaned}\nReturn strictly valid RFC-8259 JSON only.",
                     timeout_sec=self._settings.timeout_sec,
-                    max_response_bytes=self._settings.max_response_bytes,
-                    json_mode=True,
-                )
-                routed = parse_routed_intent(retry_out)
-                return routed, vram_status, "OK"
-            except Exception as exc:
-                return None, vram_status, f"Rejected invalid 4B JSON plan: {exc}"
+                    max_response_bytes=self._settings.max_response_bytes, json_mode=True)
+                routed = parse_routed_intent(raw)
+            return routed, vram_status, "OK"
         except Exception as exc:
-            return None, vram_status, f"Rejected invalid 4B JSON plan: {exc}"
+            return None, vram_status, f"Rejected injected planner response: {exc}"
 
     def _execute_whatsapp_draft(
         self,
@@ -773,21 +773,37 @@ class LocalLLMRouter:
         origin = ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT
         tier = ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_0_OS_API
 
-        # Phase 5: Prefer zero-setup logged-in WhatsApp Web bridge when Chrome extension is connected
-        if self._browser_bridge is not None and self._browser_bridge.is_connected:
-            bres = self._browser_bridge.draft_whatsapp_web(
-                recipient_alias=recipient_alias,
-                message=message,
-                original_user_prompt=original_user_prompt,
-                used_llm=used_llm,
+        if used_llm and not verify_alias_in_user_prompt(recipient_alias, original_user_prompt):
+            return RouterExecutionResult(False, used_llm, "whatsapp.draft", PolicyDecision.DENY_POLICY.value,
+                f"Blocked by Strict Parameter Binding: recipient '{recipient_alias}' did not appear in your original prompt.",
+                _ms(), vram_free_mb=vram_free_mb, youtube_hits=youtube_hits, search_hits=search_hits)
+
+        if consumed_untrusted_data:
+            taint = self._policy.evaluate(ActionRequest(
+                skill="web_whatsapp", action="fill_draft", tier=ExecutionTier.TIER_3_LOCAL_LLM,
+                effect=EffectType.EXTERNAL_SEND, origin=ActionOrigin.LLM_PLANNER,
+                consumed_untrusted_data=True,
+                target_summary="Blocked tainted browser draft from a prior fetch/read step"))
+            return RouterExecutionResult(False, used_llm, "whatsapp.draft", taint.decision.value,
+                f"[{taint.decision.value}] {taint.reason}", _ms(), vram_free_mb=vram_free_mb,
+                youtube_hits=youtube_hits, search_hits=search_hits)
+
+        # Browser drafts have one route: the gateway decomposes lookup and fill
+        # into separately schema-registered operations and owns the approval.
+        if self._browser_bridge is not None:
+            bres = self._boundary_gateway.execute_draft_plan(
+                recipient_alias, message, original_prompt=original_user_prompt,
                 consumed_untrusted_data=consumed_untrusted_data,
+                provenance="LLM draft generated from the original user request; no fetched text supplied.",
             )
+            payload = bres.get("results", {})
+            message_text = payload.get("message", "") if isinstance(payload, dict) else ""
             return RouterExecutionResult(
-                ok=bres.ok,
+                ok=bool(bres.get("ok")),
                 used_llm=used_llm,
                 intent="whatsapp.draft",
-                decision=bres.decision,
-                message=bres.message,
+                decision=str(bres.get("decision", PolicyDecision.DENY_POLICY.value)),
+                message=str(message_text),
                 latency_ms=_ms(),
                 vram_free_mb=vram_free_mb,
                 youtube_hits=youtube_hits,
@@ -795,110 +811,16 @@ class LocalLLMRouter:
                 parsed_params={"recipient": recipient_alias, "message": message, "via": "web_whatsapp"},
             )
 
-        try:
-            contact = self._whatsapp.resolve_contact(recipient_alias)
-        except Exception as exc:
-            return RouterExecutionResult(
-                ok=False,
-                used_llm=used_llm,
-                intent="whatsapp.draft",
-                decision=PolicyDecision.DENY_POLICY.value,
-                message=f"Contacts error: {exc}",
-                latency_ms=_ms(),
-                vram_free_mb=vram_free_mb,
-                youtube_hits=youtube_hits,
-                search_hits=search_hits,
-            )
-
-        if contact is None:
-            if (
-                self._browser_bridge is not None
-                and self._browser_bridge.status().get("enabled")
-                and not self._browser_bridge.is_connected
-            ):
-                return RouterExecutionResult(
-                    ok=False,
-                    used_llm=used_llm,
-                    intent="whatsapp.draft",
-                    decision=PolicyDecision.DENY_POLICY.value,
-                    message=(
-                        "Chrome Browser Bridge is offline (Chrome: OFF). "
-                        "Click Reload in chrome://extensions and retry."
-                    ),
-                    latency_ms=_ms(),
-                    vram_free_mb=vram_free_mb,
-                    youtube_hits=youtube_hits,
-                    search_hits=search_hits,
-                )
-            return RouterExecutionResult(
-                ok=False,
-                used_llm=used_llm,
-                intent="whatsapp.draft",
-                decision=PolicyDecision.DENY_POLICY.value,
-                message=(
-                    f"Contact '{recipient_alias}' not found in config/contacts.yaml. "
-                    "Add trusted contacts before drafting WhatsApp messages."
-                ),
-                latency_ms=_ms(),
-                vram_free_mb=vram_free_mb,
-                youtube_hits=youtube_hits,
-                search_hits=search_hits,
-            )
-
-        if used_llm and not verify_recipient_in_user_prompt(contact, original_user_prompt):
-            return RouterExecutionResult(
-                ok=False,
-                used_llm=used_llm,
-                intent="whatsapp.draft",
-                decision=PolicyDecision.DENY_POLICY.value,
-                message=(
-                    f"Blocked by Strict Parameter Binding: recipient '{contact.display_name}' "
-                    "did not appear in your original prompt."
-                ),
-                latency_ms=_ms(),
-                vram_free_mb=vram_free_mb,
-                youtube_hits=youtube_hits,
-                search_hits=search_hits,
-            )
-
-        req = ActionRequest(
-            skill="whatsapp",
-            action="draft",
-            tier=tier,
-            effect=EffectType.EXTERNAL_SEND,
-            origin=origin,
-            consumed_untrusted_data=consumed_untrusted_data,
-            target_summary=(
-                f"WhatsApp DRAFT to {contact.display_name} ({contact.masked_phone}): "
-                f"{message[:220]}"
-            ),
-        )
-        pol = self._policy.evaluate(req)
-        if not pol.allowed:
-            return RouterExecutionResult(
-                ok=False,
-                used_llm=used_llm,
-                intent="whatsapp.draft",
-                decision=pol.decision.value,
-                message=f"[{pol.decision.value}] {pol.reason}",
-                latency_ms=_ms(),
-                vram_free_mb=vram_free_mb,
-                youtube_hits=youtube_hits,
-                search_hits=search_hits,
-            )
-
-        ok, msg = self._whatsapp.open_draft(contact, message)
         return RouterExecutionResult(
-            ok=ok,
+            ok=False,
             used_llm=used_llm,
             intent="whatsapp.draft",
-            decision=pol.decision.value,
-            message=msg,
+            decision=PolicyDecision.DENY_POLICY.value,
+            message="WhatsApp drafts require the schema-registered Browser Gateway; no direct driver fallback is available.",
             latency_ms=_ms(),
             vram_free_mb=vram_free_mb,
             youtube_hits=youtube_hits,
             search_hits=search_hits,
-            parsed_params={"recipient": contact.display_name, "message": message},
         )
 
     def execute_intent(
@@ -930,6 +852,38 @@ class LocalLLMRouter:
                 vram_free_mb=vram_free_mb,
                 parsed_params=dict(p),
             )
+
+        if intent == "response":
+            return RouterExecutionResult(True, used_llm, intent, PolicyDecision.ALLOW.value,
+                str(p.get("text", ""))[:2048], _ms(), vram_free_mb=vram_free_mb, parsed_params=dict(p))
+
+        if intent == "gateway.find_local_file":
+            result = self._boundary_gateway.execute({"operation": "find_local_file", "params": p},
+                used_llm=used_llm, consumed_untrusted_data=consumed_untrusted_data)
+            hits = result.get("results", []) if isinstance(result, dict) else []
+            typed_hits = tuple(SearchHit(path=str(hit.get("path", "")), filename=str(hit.get("name", "")),
+                source="gateway_local", doc_tags=(), is_sensitive=False, snippet=str(hit.get("preview", "")), score=1.0)
+                for hit in hits if isinstance(hit, dict))
+            return RouterExecutionResult(bool(result.get("ok")), used_llm, intent,
+                str(result.get("decision", PolicyDecision.DENY_POLICY.value)),
+                f"Found {len(hits)} local file match(es).", _ms(), vram_free_mb=vram_free_mb,
+                search_hits=typed_hits, parsed_params=dict(p))
+
+        if intent == "gateway.web_gmail.search":
+            result = self._boundary_gateway.execute({"operation": "web_gmail.search", "params": p}, used_llm=used_llm)
+            rows = result.get("results", {}).get("mail_messages", []) if isinstance(result.get("results"), dict) else []
+            return RouterExecutionResult(bool(result.get("ok")), used_llm, intent,
+                str(result.get("decision", PolicyDecision.DENY_POLICY.value)),
+                str(result.get("results", {}).get("message", f"Found {len(rows)} Gmail result(s).")), _ms(),
+                vram_free_mb=vram_free_mb, parsed_params=dict(p))
+
+        if intent == "gateway.memory.approve_entry":
+            result = self._boundary_gateway.execute({"operation": "memory.approve_entry", "params": p},
+                original_prompt=original_user_prompt, used_llm=used_llm)
+            return RouterExecutionResult(bool(result.get("ok")), used_llm, intent,
+                str(result.get("decision", PolicyDecision.DENY_POLICY.value)),
+                "Memory entry approved and saved." if result.get("ok") else "Memory entry was not approved.",
+                _ms(), vram_free_mb=vram_free_mb, parsed_params=dict(p))
 
         if intent == "status":
             lf = self._local_finder.status()
@@ -1113,37 +1067,34 @@ class LocalLLMRouter:
 
         if intent == "mail.search":
             query = str(p.get("query") or "")
-            # Phase 5: Prefer zero-setup logged-in Gmail Web bridge when Chrome extension is connected
+            # Browser reads are always dispatched through the schema-registered gateway.
             if self._browser_bridge is not None and self._browser_bridge.is_connected:
-                bres = self._browser_bridge.search_gmail_web(
-                    query=query,
-                    limit=int(p.get("limit") or 5),
-                    origin=origin,
-                    tier=tier,
-                    consumed_untrusted_data=consumed_untrusted_data,
-                )
-                if not bres.ok:
+                gwres = self._boundary_gateway.execute({"operation": "web_gmail.search", "params": {
+                    "query": query[:140], "limit": max(1, min(int(p.get("limit") or 5), 10))}},
+                    used_llm=used_llm, consumed_untrusted_data=consumed_untrusted_data)
+                if not gwres.get("ok"):
                     return RouterExecutionResult(
                         ok=False,
                         used_llm=used_llm,
                         intent=intent,
-                        decision=bres.decision,
-                        message=bres.message,
+                        decision=str(gwres.get("decision", PolicyDecision.DENY_POLICY.value)),
+                        message=str(gwres.get("results", {}).get("message", "Gmail search blocked.")),
                         latency_ms=_ms(),
                         vram_free_mb=vram_free_mb,
                         parsed_params=dict(p),
                     )
-                msgs = list(bres.mail_messages)
-                final_msg = bres.message
+                rows = gwres.get("results", {}).get("mail_messages", [])
+                msgs = [MailMessage(**row) for row in rows if isinstance(row, dict)]
+                final_msg = str(gwres.get("results", {}).get("message", "Gmail search complete."))
                 if msgs and bool(p.get("summarize", True)) and used_llm:
                     s_ok, s_txt = self.summarize_mail_hits(query, msgs)
                     if s_ok:
-                        final_msg = f"{bres.message} Summary: {s_txt}"
+                        final_msg = f"{final_msg} Summary: {s_txt}"
                 return RouterExecutionResult(
                     ok=True,
                     used_llm=used_llm,
                     intent=intent,
-                    decision=bres.decision,
+                    decision=str(gwres.get("decision", PolicyDecision.ALLOW.value)),
                     message=final_msg,
                     latency_ms=_ms(),
                     vram_free_mb=vram_free_mb,
@@ -1235,34 +1186,12 @@ class LocalLLMRouter:
             )
 
         if intent == "file_to_whatsapp":
-            if self._browser_bridge is None or not self._browser_bridge.status().get("enabled"):
-                return RouterExecutionResult(
-                    ok=False,
-                    used_llm=used_llm,
-                    intent=intent,
-                    decision=PolicyDecision.DENY_POLICY.value,
-                    message="Chrome Browser Bridge is disabled or unavailable.",
-                    latency_ms=_ms(),
-                    vram_free_mb=vram_free_mb,
-                    parsed_params=dict(p),
-                )
-            bres = self._browser_bridge.find_or_download_and_attach_whatsapp(
-                query=str(p.get("file_description") or p.get("query") or ""),
-                recipient_alias=str(p.get("recipient") or ""),
-                source_group=p.get("source_group"),
-                sender_filter=p.get("sender") or p.get("sender_filter"),
-                file_type=p.get("file_type"),
-                original_user_prompt=original_user_prompt,
-                local_finder=self._local_finder,
-                used_llm=used_llm,
-                selector_fn=self.select_best_file_candidate if used_llm else None,
-            )
             return RouterExecutionResult(
-                ok=bres.ok,
+                ok=False,
                 used_llm=used_llm,
                 intent=intent,
-                decision=bres.decision,
-                message=bres.message,
+                decision=PolicyDecision.DENY_POLICY.value,
+                message="File attachments are unavailable until a separate single-effect gateway schema and review test are added.",
                 latency_ms=_ms(),
                 vram_free_mb=vram_free_mb,
                 parsed_params=dict(p),

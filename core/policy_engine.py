@@ -640,6 +640,12 @@ class PolicyEngine:
     ) -> PolicyResult:
         latency_ms = int((time.perf_counter() - t0) * 1000)
         raw_summary = req.target_summary or (req.command or "")
+        from core.pii_scrubber import scrub_for_index
+        scrubbed_summary = scrub_for_index(redact_audit_summary(raw_summary), is_ocr=False)
+        audit_summary = (
+            "[REDACTED: sensitive government ID or payment card detected]"
+            if scrubbed_summary.is_sensitive_doc else scrubbed_summary.indexed_body
+        )
         self._audit.log(
             AuditRecord(
                 timestamp=AuditRecord.now_iso(),
@@ -651,7 +657,7 @@ class PolicyEngine:
                 risk_tier=result.risk_tier.value,
                 decision=result.decision.value,
                 reason=result.reason,
-                target_summary=redact_audit_summary(raw_summary),
+                target_summary=redact_audit_summary(audit_summary),
                 llm_tainted=llm_tainted,
                 latency_ms=latency_ms,
             )

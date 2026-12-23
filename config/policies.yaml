@@ -119,6 +119,8 @@ skills:
     shadow_mode: false
   web_whatsapp.fill_draft:
     risk_tier: "ask"
+  memory.approve_entry:
+    risk_tier: "ask"
     shadow_mode: false
   web_whatsapp.download_group_media:
     risk_tier: "safe"

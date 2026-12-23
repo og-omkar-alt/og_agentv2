@@ -21,8 +21,11 @@ from core.models import (
 )
 from core.policy_engine import PolicyEngine
 from core.privacy_guard import PrivacyGuard
+from core.paths import PROJECT_ROOT
 from core.storage import AuditStore
 from core.llm_router import LocalLLMRouter
+from core.boundary_gateway import BoundaryGateway, KillSwitch
+from core.browser_gateway_driver import BrowserGatewayDriver
 from core.workflows import WorkflowEngine
 from skills.keep_awake import KeepAwakeSkill
 from skills.local_finder import LocalFinderSkill
@@ -121,6 +124,13 @@ class AgentDaemon:
             settings=self.settings.browser_bridge,
             transport=browser_transport,
         )
+        self.boundary_kill_switch = KillSwitch()
+        self.boundary_gateway = BoundaryGateway(
+            PROJECT_ROOT, self.audit, kill_switch=self.boundary_kill_switch,
+            browser_driver=BrowserGatewayDriver(self.browser_bridge), policy=self.policy,
+            memory_path=Path(self.settings.data_dir) / "approved_memory.json",
+            planner_endpoint=self.settings.llm_router.endpoint, planner_model=self.settings.llm_router.model,
+        )
         self.llm_router = LocalLLMRouter(
             settings=self.settings.llm_router,
             policy=self.policy,
@@ -132,6 +142,7 @@ class AgentDaemon:
             mail_reader=self.mail_reader,
             whatsapp=self.whatsapp,
             browser_bridge=self.browser_bridge,
+            boundary_gateway=self.boundary_gateway,
         )
 
         self._exit_fn = exit_fn
@@ -201,6 +212,7 @@ class AgentDaemon:
         if self._emergency_triggered.is_set():
             return
         self._emergency_triggered.set()
+        self.boundary_kill_switch.enabled = False
         self._shutdown_event.set()
 
         def _force_exit() -> None:

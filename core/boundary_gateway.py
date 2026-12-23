@@ -8,9 +8,13 @@ import subprocess
 import sys
 import time
 from typing import Callable, Mapping
+from urllib.parse import urlparse
 
 from core.models import AuditRecord
 from core.storage import AuditStore
+from core.browser_gateway_driver import BoundChat, BrowserGatewayDriver
+from core.memory_store import MemoryStore
+from core.models import ActionOrigin, ActionRequest, EffectType, ExecutionTier
 
 
 @dataclass(frozen=True)
@@ -35,17 +39,21 @@ class OperationSchema:
         if set(raw) != {"name", "effects", "parameters", "driver"}:
             raise ValueError("schema has missing or extra fields")
         effects = raw["effects"]
-        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x for x in effects):
+        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x in {"read_only_local", "read_only_web", "external_send", "file_write"} for x in effects):
             raise ValueError("operation must declare exactly one effect class")
         params = raw["parameters"]
         if not isinstance(params, (list, tuple)):
             raise ValueError("parameters must be a static list")
         rules = []
+        names: set[str] = set()
         for item in params:
             if not isinstance(item, Mapping) or set(item) - {"name", "kind", "required", "max_length", "minimum", "maximum"}:
                 raise ValueError("invalid parameter rule")
             if not isinstance(item.get("name"), str) or item.get("kind") not in ("string", "integer"):
                 raise ValueError("invalid parameter rule")
+            if not item["name"] or item["name"] in names:
+                raise ValueError("parameter names must be unique and non-empty")
+            names.add(item["name"])
             if "required" in item and type(item["required"]) is not bool:
                 raise ValueError("required must be boolean")
             if "max_length" in item and (type(item["max_length"]) is not int or item["max_length"] < 1):
@@ -56,7 +64,7 @@ class OperationSchema:
                 raise ValueError("invalid integer bounds")
             rules.append(ParameterRule(item["name"], item["kind"], bool(item.get("required", True)),
                                        int(item.get("max_length", 512)), item.get("minimum"), item.get("maximum")))
-        if not isinstance(raw["name"], str) or not isinstance(raw["driver"], str):
+        if not isinstance(raw["name"], str) or not raw["name"] or not isinstance(raw["driver"], str) or not raw["driver"]:
             raise ValueError("invalid schema identity")
         return cls(raw["name"], tuple(effects), tuple(rules), raw["driver"])
 
@@ -86,6 +94,14 @@ class OperationSchema:
 FILE_SEARCH_SCHEMA = OperationSchema.load({
     "name": "find_local_file", "effects": ["read_only_local"], "driver": "local_file",
     "parameters": [{"name": "query", "kind": "string", "max_length": 256}, {"name": "limit", "kind": "integer", "minimum": 1, "maximum": 20}],
+})
+GMAIL_SEARCH_SCHEMA = OperationSchema.load({
+    "name": "web_gmail.search", "effects": ["read_only_web"], "driver": "browser_bridge",
+    "parameters": [{"name": "query", "kind": "string", "max_length": 140}, {"name": "limit", "kind": "integer", "minimum": 1, "maximum": 10}],
+})
+MEMORY_WRITE_SCHEMA = OperationSchema.load({
+    "name": "memory.approve_entry", "effects": ["file_write"], "driver": "memory",
+    "parameters": [{"name": "text", "kind": "string", "max_length": 500}],
 })
 
 
@@ -127,13 +143,33 @@ class _LocalFileDriver:
 class BoundaryGateway:
     """The sole planned-intent entry point and the only owner of driver objects."""
     def __init__(self, root: str | Path, audit: AuditStore, kill_switch: KillSwitch | None = None,
-                 checkpoint_hook: Callable[[str], None] | None = None, planner_timeout: float = 2.0):
+                 checkpoint_hook: Callable[[str], None] | None = None, planner_timeout: float = 30.0,
+                 browser_driver: BrowserGatewayDriver | None = None, policy=None,
+                 memory_path: str | Path | None = None,
+                 planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b"):
         self._root = Path(root).resolve()
         self._audit = audit
         self._kill = kill_switch or KillSwitch()
         self._hook = checkpoint_hook
         self._planner_timeout = planner_timeout
+        endpoint = urlparse(planner_endpoint)
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("planner endpoint must be loopback HTTP")
+        self._planner_endpoint = planner_endpoint.rstrip("/")
+        self._planner_model = planner_model
         self._schemas = {FILE_SEARCH_SCHEMA.name: FILE_SEARCH_SCHEMA}
+        self._schemas[MEMORY_WRITE_SCHEMA.name] = MEMORY_WRITE_SCHEMA
+        self._browser = browser_driver
+        self._bound: dict[str, BoundChat] = {}
+        self._bound_created: dict[str, float] = {}
+        self._policy = policy
+        self._memory = MemoryStore(memory_path or (self._root / ".agent_memory.json"))
+        if browser_driver is not None:
+            self._schemas.update({
+                "web_whatsapp.search_chats": OperationSchema.load({"name": "web_whatsapp.search_chats", "effects": ["read_only_web"], "driver": "browser_bridge", "parameters": [{"name": "alias", "kind": "string", "max_length": 60}]}),
+                "web_whatsapp.fill_draft": OperationSchema.load({"name": "web_whatsapp.fill_draft", "effects": ["external_send"], "driver": "browser_bridge", "parameters": [{"name": "bound_id", "kind": "string", "max_length": 64}, {"name": "message", "kind": "string", "max_length": 1000}]}),
+                "web_gmail.search": GMAIL_SEARCH_SCHEMA,
+            })
         self.__file_driver = _LocalFileDriver(self._root)
 
     def _checkpoint(self, name: str) -> None:
@@ -148,9 +184,9 @@ class BoundaryGateway:
             raise ValueError("invalid user request")
         proc = subprocess.Popen([sys.executable, "-m", "core.planner_stub"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                cwd=str(Path(__file__).resolve().parents[1]))
+                                cwd=str(Path(__file__).resolve().parents[1]), env=self._planner_environment())
         try:
-            out, _ = proc.communicate(json.dumps({"request": request}), timeout=self._planner_timeout)
+            out, _ = proc.communicate(json.dumps({"request": request, "memory": self._memory.list()[-20:]}), timeout=self._planner_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             try:
@@ -161,6 +197,15 @@ class BoundaryGateway:
         if proc.returncode != 0:
             raise RuntimeError("planner process failed")
         return self._decode_planner_message(out)
+
+    def _planner_environment(self) -> dict[str, str]:
+        # Do not forward credentials or unrelated application environment to planner.
+        allowed = ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP")
+        env = {k: __import__("os").environ[k] for k in allowed if k in __import__("os").environ}
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        env["LOCAL_OS_AGENT_OLLAMA_ENDPOINT"] = self._planner_endpoint
+        env["LOCAL_OS_AGENT_OLLAMA_MODEL"] = self._planner_model
+        return env
 
     @staticmethod
     def _decode_planner_message(raw: str) -> dict[str, object]:
@@ -175,9 +220,27 @@ class BoundaryGateway:
             params = msg["params"]
             if not isinstance(params, dict) or set(params) != {"text"} or not isinstance(params["text"], str) or len(params["text"]) > 2048:
                 raise ValueError("invalid respond result")
+        elif msg["operation"] == "find_local_file":
+            FILE_SEARCH_SCHEMA.validate(msg["params"])
+        elif msg["operation"] == "web_whatsapp.draft":
+            p = msg["params"]
+            if not isinstance(p, dict) or set(p) != {"recipient", "message"}:
+                raise ValueError("invalid draft plan parameters")
+            if not isinstance(p["recipient"], str) or not 1 <= len(p["recipient"]) <= 60:
+                raise ValueError("invalid recipient alias")
+            if not isinstance(p["message"], str) or not 1 <= len(p["message"]) <= 1000:
+                raise ValueError("invalid draft text")
+        elif msg["operation"] == "web_gmail.search":
+            GMAIL_SEARCH_SCHEMA.validate(msg["params"])
+        elif msg["operation"] == "memory.approve_entry":
+            MEMORY_WRITE_SCHEMA.validate(msg["params"])
+        else:
+            raise ValueError("planner returned unsupported operation")
         return msg
 
-    def execute(self, intent: Intent | Mapping[str, object]) -> dict[str, object]:
+    def execute(self, intent: Intent | Mapping[str, object], *, original_prompt: str = "",
+                used_llm: bool = True, consumed_untrusted_data: bool = False,
+                provenance: str = "direct user request") -> dict[str, object]:
         self._checkpoint("before_approval")
         if isinstance(intent, Intent):
             operation, params = intent.operation, intent.params
@@ -191,24 +254,104 @@ class BoundaryGateway:
             raise ValueError("unknown operation")
         schema = self._schemas[operation]
         validated = schema.validate(params)
-        self._checkpoint("before_dispatch")
         started = time.perf_counter()
         try:
-            if schema.driver != "local_file" or schema.effects != ("read_only_local",):
+            if schema.driver == "local_file" and schema.effects == ("read_only_local",):
+                self._checkpoint("before_dispatch")
+                result = self.__file_driver.search(str(validated["query"]), int(validated["limit"]))
+                decision, reason = "ALLOW", "gateway validated read-only local operation"
+            elif schema.driver == "browser_bridge" and self._browser is not None:
+                if operation == "web_whatsapp.search_chats" and schema.effects == ("read_only_web",):
+                    self._checkpoint("before_dispatch")
+                    res, bound = self._browser.search_chats(str(validated["alias"]), original_prompt, used_llm)
+                    if bound is None:
+                        result, decision, reason = {"message": res.message, "chats": [c.__dict__ for c in res.chats]}, res.decision, res.message
+                    else:
+                        import secrets
+                        now = time.monotonic()
+                        for token, created in list(self._bound_created.items()):
+                            if now - created > 60:
+                                self._bound.pop(token, None)
+                                self._bound_created.pop(token, None)
+                        bound_id = secrets.token_urlsafe(24)
+                        self._bound[bound_id] = bound
+                        self._bound_created[bound_id] = now
+                        if len(self._bound) > 64:
+                            oldest = min(self._bound_created, key=self._bound_created.get)
+                            self._bound.pop(oldest, None)
+                            self._bound_created.pop(oldest, None)
+                        result, decision, reason = {"bound_id": bound_id, "chat": bound.chat.__dict__}, res.decision, res.message
+                elif operation == "web_gmail.search" and schema.effects == ("read_only_web",):
+                    self._checkpoint("before_dispatch")
+                    res = self._browser.search_gmail(str(validated["query"]), int(validated["limit"]), used_llm)
+                    result = {"message": res.message, "mail_messages": [m.__dict__ for m in res.mail_messages]}
+                    decision, reason = res.decision, res.message
+                elif operation == "web_whatsapp.fill_draft" and schema.effects == ("external_send",):
+                    bound = self._bound.pop(str(validated["bound_id"]), None)
+                    created = self._bound_created.pop(str(validated["bound_id"]), None)
+                    if bound is None or created is None or time.monotonic() - created > 60:
+                        raise ValueError("unknown, expired, or already used chat binding")
+                    res = self._browser.fill_draft(bound, str(validated["message"]), provenance,
+                        consumed_untrusted_data, used_llm, before_dispatch=lambda: self._checkpoint("before_dispatch"))
+                    result, decision, reason = {"message": res.message}, res.decision, res.message
+                else:
+                    raise PermissionError("operation/effect mismatch")
+            elif schema.driver == "memory" and schema.effects == ("file_write",):
+                entry = self.approve_memory_entry(str(validated["text"]), original_prompt)
+                result, decision, reason = entry, "ALLOW_USER", "Memory entry saved after explicit approval"
+            else:
                 raise PermissionError("unsupported driver/effect")
-            result = self.__file_driver.search(str(validated["query"]), int(validated["limit"]))
-            decision, reason = "ALLOW", "gateway validated read-only local operation"
         except Exception as exc:
             result, decision, reason = [], "DENY_POLICY", str(exc)
-        self._audit.log(AuditRecord(AuditRecord.now_iso(), "planner_process", "local_file", operation,
-                                    0, schema.effects[0], "safe", decision, reason,
-                                    str(validated.get("query", ""))[:240], False,
+        target = str(validated.get("query", validated.get("alias", "")))
+        self._audit.log(AuditRecord(AuditRecord.now_iso(), "planner_process", schema.driver, operation,
+                                    0, schema.effects[0], "ask" if schema.effects[0] == "external_send" else "safe", decision, reason,
+                                    target[:240], consumed_untrusted_data,
                                     int((time.perf_counter()-started)*1000)))
-        return {"ok": decision == "ALLOW", "decision": decision, "results": result}
+        return {"ok": decision in ("ALLOW", "ALLOW_USER"), "decision": decision, "results": result}
+
+    def execute_draft_plan(self, alias: str, message: str, *, original_prompt: str,
+                           consumed_untrusted_data: bool = False, provenance: str = "direct user request") -> dict[str, object]:
+        """Gateway decomposition: one read op followed by one independently gated send-effect op."""
+        found = self.execute({"operation": "web_whatsapp.search_chats", "params": {"alias": alias}},
+                             original_prompt=original_prompt, used_llm=True)
+        if not found["ok"]:
+            return found
+        bound_id = found["results"]["bound_id"]
+        return self.execute({"operation": "web_whatsapp.fill_draft", "params": {"bound_id": bound_id, "message": message}},
+                            original_prompt=original_prompt, used_llm=True,
+                            consumed_untrusted_data=consumed_untrusted_data, provenance=provenance)
 
     def run(self, request: str) -> dict[str, object]:
         planned = self.plan(request)
         if planned.get("operation") == "respond":
             self._checkpoint("before_approval")
             return {"ok": True, "response": planned["params"]["text"]}
+        if planned["operation"] == "web_whatsapp.draft":
+            p = planned["params"]
+            return self.execute_draft_plan(p["recipient"], p["message"], original_prompt=request)
+        if planned["operation"] == "web_gmail.search":
+            return self.execute({"operation": "web_gmail.search", "params": planned["params"]},
+                                original_prompt=request, used_llm=True)
+        if planned["operation"] == "memory.approve_entry":
+            return self.execute(planned, original_prompt=request, used_llm=True)
         return self.execute(planned)
+
+    def approve_memory_entry(self, text: str, source_request: str) -> dict[str, str]:
+        """Persist exactly one memory entry only after an explicit policy approval."""
+        if self._policy is None or not isinstance(text, str) or not text.strip() or not isinstance(source_request, str) or not source_request.strip():
+            raise ValueError("memory write requires policy, text, and source request")
+        req = ActionRequest("memory", "approve_entry", ExecutionTier.TIER_0_OS_API,
+            EffectType.FILE_WRITE, ActionOrigin.USER_DIRECT,
+            target_summary=f"Save this memory entry from approved request '{source_request[:240]}':\n{text}")
+        decision = self._policy.evaluate(req)
+        if not decision.allowed:
+            raise PermissionError(f"memory entry not approved: {decision.decision.value}")
+        self._checkpoint("before_dispatch")
+        return self._memory._append_approved(text.strip(), source_request.strip())
+
+    def list_memory(self) -> list[dict[str, str]]:
+        return self._memory.list()
+
+    def delete_memory(self, entry_id: str) -> bool:
+        return self._memory._delete_local(entry_id)

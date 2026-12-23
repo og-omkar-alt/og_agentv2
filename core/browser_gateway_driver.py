@@ -1,0 +1,111 @@
+"""Gateway-owned adapter for the existing privacy-scrubbed browser bridge."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from core.models import ActionOrigin, ActionRequest, EffectType, ExecutionTier, PolicyDecision
+from skills.browser_bridge import BrowserBridgeResult, BrowserBridgeSkill, WebWhatsAppChat, filter_bound_whatsapp_chats, verify_alias_in_user_prompt
+
+
+@dataclass(frozen=True)
+class BoundChat:
+    alias: str
+    chat: WebWhatsAppChat
+    original_prompt: str
+
+
+class BrowserGatewayDriver:
+    """No planner-facing method performs more than one browser effect."""
+
+    def __init__(self, bridge: BrowserBridgeSkill):
+        self._bridge = bridge
+
+    def search_chats(self, alias: str, original_prompt: str, used_llm: bool) -> tuple[BrowserBridgeResult, BoundChat | None]:
+        if used_llm and not verify_alias_in_user_prompt(alias, original_prompt):
+            return BrowserBridgeResult(False, PolicyDecision.DENY_POLICY.value,
+                f"Blocked by Strict Parameter Binding: recipient '{alias}' did not appear in your original prompt."), None
+        res = self._bridge.search_whatsapp_chats(
+            alias, origin=ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT,
+            tier=ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM,
+        )
+        if not res.ok:
+            return res, None
+        matches = filter_bound_whatsapp_chats(list(res.chats), alias, original_prompt, used_llm)
+        if not matches:
+            return BrowserBridgeResult(False, PolicyDecision.DENY_POLICY.value,
+                f"No WhatsApp Web chat matched trusted recipient '{alias}'.", chats=res.chats), None
+        if len(matches) > 1:
+            callback = self._bridge._disambiguate_cb
+            if callback is None:
+                return BrowserBridgeResult(False, PolicyDecision.DENY_USER.value,
+                    f"Multiple WhatsApp chats matched '{alias}'; disambiguation required.", chats=tuple(matches)), None
+            chosen = callback(alias, list(matches))
+            if chosen is None:
+                return BrowserBridgeResult(False, PolicyDecision.DENY_USER.value,
+                    f"Cancelled: no chat selected for '{alias}'.", chats=tuple(matches)), None
+            if not any(x.chat_id == chosen.chat_id and x.display_name == chosen.display_name for x in matches):
+                return BrowserBridgeResult(False, PolicyDecision.DENY_POLICY.value,
+                    "Selected chat was not in the bound candidate set.", chats=tuple(matches)), None
+        else:
+            chosen = matches[0]
+        return BrowserBridgeResult(True, res.decision, f"Bound chat: {chosen.display_name}.", chats=(chosen,)), BoundChat(alias, chosen, original_prompt)
+
+    def search_gmail(self, query: str, limit: int = 5, used_llm: bool = True) -> BrowserBridgeResult:
+        return self._bridge.search_gmail_web(query, origin=ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT,
+            tier=ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM, limit=limit)
+
+    def fill_draft(self, bound: BoundChat, message: str, provenance: str,
+                   consumed_untrusted_data: bool, used_llm: bool = True,
+                   before_dispatch: Callable[[], None] | None = None) -> BrowserBridgeResult:
+        # Re-search the bound alias immediately before confirmation. Never select a
+        # different result here; changed/ambiguous state aborts this confirmation.
+        origin = ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT
+        tier = ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM
+        fresh = self._bridge.search_whatsapp_chats(bound.alias, origin=origin, tier=tier)
+        if not fresh.ok or not any(c.chat_id == bound.chat.chat_id and c.display_name == bound.chat.display_name for c in fresh.chats):
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                "Destination changed after lookup. Aborted; search and confirm again.", chats=fresh.chats)
+        chat = bound.chat
+        snippet = chat.last_message_snippet or "(no preview)"
+        envelope = (
+            "External WhatsApp draft; this fills the compose box and never sends.\n"
+            f"Channel: WhatsApp Web\nRecipient: {chat.display_name}\n"
+            f"Disambiguation context (last message): {snippet}\n"
+            f"Provenance: {provenance}\nExact draft:\n{message}"
+        )
+        req = ActionRequest("web_whatsapp", "fill_draft", tier, EffectType.EXTERNAL_SEND,
+            origin=origin, consumed_untrusted_data=consumed_untrusted_data,
+            target_summary=envelope)
+        pol = self._bridge._policy.evaluate(req)
+        review_id = self._bridge._policy._audit.log_external_review(
+            "WhatsApp Web", chat.display_name, envelope, pol.decision.value,
+            "approved-confirmation-complete" if pol.allowed else "blocked-or-denied",
+        )
+        if not pol.allowed:
+            return BrowserBridgeResult(False, pol.decision.value, f"[{pol.decision.value}] {pol.reason}", chats=(chat,))
+        # The extension independently re-reads the active header and aborts on a
+        # mismatch immediately before filling. It has no Send/Enter code path.
+        try:
+            if before_dispatch is not None:
+                before_dispatch()
+            response = self._bridge._transport.send_command("whatsapp.fill_draft", {
+                "chat_id": chat.chat_id, "search_alias": bound.alias,
+                "expected_display_name": chat.display_name,
+                "expected_snippet": chat.last_message_snippet,
+                "message": message,
+            }, timeout_sec=self._bridge._settings.request_timeout_sec)
+        except Exception:
+            self._bridge._policy._audit.update_external_review_state(review_id, "ABORTED", "approved-but-dispatch-aborted")
+            raise
+        if response.get("blind_spot") or response.get("incognito"):
+            self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value, "aborted-privacy-guard")
+            return BrowserBridgeResult(False, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value,
+                "[DENY_PRIVACY_BLIND_SPOT] Browser privacy guard blocked the fill.", chats=(chat,), blind_spot=True)
+        if not response.get("ok"):
+            self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.ABORTED_TOCTOU.value, "aborted-before-draft-fill")
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                f"Draft fill aborted: {response.get('error', 'bridge failure')}", chats=(chat,))
+        self._bridge._policy._audit.update_external_review_state(review_id, pol.decision.value, "draft-filled-not-sent")
+        return BrowserBridgeResult(True, pol.decision.value,
+            f"Filled draft for {chat.display_name}. Review it in WhatsApp Web; it was not sent.", chats=(chat,))

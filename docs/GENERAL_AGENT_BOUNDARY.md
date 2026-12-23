@@ -1,14 +1,18 @@
 # General Desktop Agent: Boundary First
 
-## Current slice
+## Implemented slice
 
 Phase 5 already routes many operations through `PolicyEngine.evaluate`, which is
 the natural enforcement chokepoint. It hard denies generic network egress, forces
 `EXTERNAL_SEND` to at least `ASK`, applies the untrusted data firewall, and writes
 local audit records. The WhatsApp browser extension is draft only. This is a useful
-foundation, but it is not yet the general agent boundary: `ActionRequest.effect` is
-supplied by the caller, confirmation details are mostly packed into a summary, and
-there is no universal executor that makes bypassing the policy engine impossible.
+foundation. Slice 2 adds gateway-owned Ollama planning, local memory, and
+schema-registered local-file, Gmail-search, WhatsApp-search, and WhatsApp-draft
+operations. Browser draft review carries the resolved display name, scrubbed last
+message snippet, exact draft, and provenance. The extension binds fill to the
+selected row identity and aborts on a changed target. Direct WhatsApp draft routing
+outside the gateway is disabled; file attachment is deferred until its mixed
+read/download/write effects can be decomposed into separately reviewed operations.
 
 ## Architecture proposal
 
@@ -43,11 +47,13 @@ that declare zero or multiple effects.
 ## The single chokepoint
 
 `BoundaryGateway.execute(intent)` is the only route from a planned intent to a
-side effect. The planner runs in a separate, least-privilege process and communicates
-with the gateway over a narrow typed IPC protocol. It receives schemas and results,
-never driver objects, credentials, or driver process handles. The gateway and driver
-processes do not accept planner-supplied code. IPC messages name a registered
-operation and supply validated data only. The gateway derives effect from the
+registered driver side effect. The planner runs in a separate subprocess and
+communicates with the gateway over narrow JSON IPC. It receives no driver objects,
+credentials, or driver process handles, and the gateway starts it with a minimal
+environment and loopback Ollama endpoint. The subprocess still has the same Windows
+user token and filesystem permissions as the gateway; OS-level sandboxing is not
+implemented. IPC messages name a registered operation and supply untrusted data.
+The gateway derives effect from the
 human-reviewed operation schema and destination, rather than trusting a
 planner-provided label. Every step in a multi-step plan passes through the gateway
 independently, including steps created after observations.
@@ -111,6 +117,7 @@ click Send or press Enter.
 4. Add local LLM planning, then local conversational memory.
 5. Add further app drivers only through the same capability boundary.
 
-This document describes the target architecture. Phase 5 does not yet satisfy the
-universal gateway or exact external review envelope; those are the next engineering
-steps before enabling broader app automation.
+The planner currently supports response, local-file search, Gmail search, WhatsApp
+draft, and explicitly approved memory-write intents. It does not plan arbitrary app
+workflows. OS-level planner sandboxing and schema-registered attachment flows remain
+open before broader automation.

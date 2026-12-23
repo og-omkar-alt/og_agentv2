@@ -50,6 +50,48 @@ class AuditStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);"
             )
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS external_review_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    envelope TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    state TEXT NOT NULL
+                )
+            """)
+            self._commit()
+
+    def log_external_review(self, channel: str, destination: str, envelope: str,
+                            decision: str, state: str) -> int:
+        """Local full review record; credential-like values are scrubbed, body is not truncated."""
+        from core.policy_engine import redact_secrets_in_text
+        from core.pii_scrubber import scrub_for_index
+        scrubbed = scrub_for_index(redact_secrets_in_text(envelope, max_scan_len=128_000), is_ocr=False)
+        safe_envelope = "[REDACTED: sensitive government ID or payment card detected]" if scrubbed.is_sensitive_doc else scrubbed.indexed_body
+        safe_destination = redact_secrets_in_text(destination, max_scan_len=1024)
+        with self._lock:
+            if self._closed:
+                return -1
+            cur = self._conn.execute("INSERT INTO external_review_logs(timestamp,channel,destination,envelope,decision,state) VALUES(?,?,?,?,?,?)",
+                (AuditRecord.now_iso(), channel[:80], safe_destination[:256], safe_envelope, decision[:80], state[:120]))
+            self._commit()
+            return int(cur.lastrowid)
+
+    def recent_external_reviews(self, limit: int = 20) -> list[dict[str, str]]:
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute("SELECT * FROM external_review_logs ORDER BY id DESC LIMIT ?", (max(1, limit),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_external_review_state(self, review_id: int, decision: str, state: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._conn.execute("UPDATE external_review_logs SET decision=?, state=? WHERE id=?",
+                               (decision[:80], state[:120], int(review_id)))
             self._commit()
 
     def _insert_locked(self, record: AuditRecord) -> int:
