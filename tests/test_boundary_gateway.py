@@ -241,6 +241,27 @@ def test_llm_adversarial_recipient_is_rejected_by_gateway_binding(tmp_path, monk
     assert transport.commands == []
 
 
+def test_planner_disables_reasoning_and_caps_json_generation(monkeypatch):
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): return None
+        def read(self, _n):
+            return json.dumps({"message": {"content": json.dumps({
+                "operation": "respond", "params": {"text": "Ready"}})}}).encode()
+
+    seen = {}
+    def fake_urlopen(request, timeout):
+        seen["body"] = json.loads(request.data)
+        seen["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr(planner_stub, "urlopen", fake_urlopen)
+    result = planner_stub.plan("Say ready", "http://127.0.0.1:11434", "qwen3:4b")
+    assert result == {"operation": "respond", "params": {"text": "Ready"}}
+    assert seen["body"]["think"] is False
+    assert seen["body"]["options"]["num_predict"] == 256
+
+
 def test_gateway_kill_switch_after_external_approval_prevents_browser_dispatch(tmp_path):
     kill = KillSwitch()
     seen = {"dispatches": 0}

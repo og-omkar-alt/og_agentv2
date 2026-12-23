@@ -22,7 +22,8 @@ schemas, executable code, or additional fields."""
 def plan(request: str, endpoint: str, model: str, memory: list[dict[str, str]] | None = None,
          timeout: float = 60.0) -> dict[str, object]:
     url = endpoint.rstrip("/") + "/api/chat"
-    body = json.dumps({"model": model, "stream": False, "format": "json", "keep_alive": "2m",
+    body = json.dumps({"model": model, "stream": False, "format": "json", "think": False,
+        "options": {"num_predict": 256}, "keep_alive": "2m",
         "messages": [{"role": "system", "content": SYSTEM},
                      {"role": "user", "content": json.dumps({"request": request, "approved_memory": memory or []})}]}).encode()
     req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
