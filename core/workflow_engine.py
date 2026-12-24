@@ -133,8 +133,14 @@ class TaskReport:
         return "\n".join(lines)
 
 
+class ReservationState(str, Enum):
+    AVAILABLE = "AVAILABLE"
+    IN_FLIGHT = "IN_FLIGHT"
+    COMMITTED = "COMMITTED"
+
+
 class DuplicateSendGuard:
-    """Thread-safe atomic idempotency guard preventing duplicate external sends on retry or race."""
+    """Thread-safe atomic idempotency guard with explicit AVAILABLE / IN_FLIGHT / COMMITTED states."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -146,17 +152,31 @@ class DuplicateSendGuard:
         digest = hashlib.sha256(content.strip().encode("utf-8")).hexdigest()[:16]
         return f"{channel.strip().lower()}|{recipient.strip().lower()}|{task_id}|{digest}"
 
-    def already_sent(self, key: str) -> bool:
+    def state(self, key: str) -> ReservationState:
         with self._lock:
-            return key in self._sent_keys or key in self._in_flight_keys
+            if key in self._sent_keys:
+                return ReservationState.COMMITTED
+            if key in self._in_flight_keys:
+                return ReservationState.IN_FLIGHT
+            return ReservationState.AVAILABLE
+
+    def already_sent(self, key: str) -> bool:
+        return self.state(key) != ReservationState.AVAILABLE
+
+    def reserve_with_state(self, key: str) -> tuple[bool, ReservationState]:
+        """Atomically reserve `key` if AVAILABLE; otherwise report its actual state."""
+        with self._lock:
+            if key in self._sent_keys:
+                return False, ReservationState.COMMITTED
+            if key in self._in_flight_keys:
+                return False, ReservationState.IN_FLIGHT
+            self._in_flight_keys.add(key)
+            return True, ReservationState.IN_FLIGHT
 
     def reserve(self, key: str) -> bool:
         """Atomically claim `key` for an in-flight send; returns False if already in-flight or sent."""
-        with self._lock:
-            if key in self._sent_keys or key in self._in_flight_keys:
-                return False
-            self._in_flight_keys.add(key)
-            return True
+        ok, _st = self.reserve_with_state(key)
+        return ok
 
     def commit(self, key: str) -> None:
         """Promote an in-flight reservation to permanently sent."""

@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from core.workflow_engine import (
     DynamicWorkflowRunner,
+    ReservationState,
     StepDef,
     StepOutcome,
     TaskReport,
@@ -140,11 +141,22 @@ def build_youtube_to_whatsapp_steps(
         key = ""
         if guard is not None:
             key = guard.make_key("whatsapp", chat.display_name, msg_text)
-            if not guard.reserve(key):
+            reserved, existing_state = guard.reserve_with_state(key)
+            if not reserved:
+                if existing_state == ReservationState.COMMITTED:
+                    return StepOutcome(
+                        ok=True,
+                        summary="Skipped duplicate draft: identical draft was previously verified.",
+                        verified=True,
+                    )
                 return StepOutcome(
-                    ok=True,
-                    summary="Skipped duplicate send (already in-flight or drafted).",
-                    verified=True,
+                    ok=False,
+                    summary="",
+                    error=(
+                        "An earlier identical draft operation is still unresolved (IN_FLIGHT). "
+                        "Refusing to retry or report success."
+                    ),
+                    recoverable=False,
                 )
         if cancel.is_set():
             if guard is not None and key:
