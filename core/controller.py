@@ -50,6 +50,7 @@ class UISnapshot:
     pending_tasks: int
     last_message: str
     recent_logs: list[dict[str, Any]]
+    workflow_progress: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,7 +110,22 @@ class AgentController:
         self._cached_hits: tuple[SearchHit, ...] = ()
         self._cached_yt_hits: tuple[Any, ...] = ()
         self._cached_mail_hits: tuple[Any, ...] = ()
+        self._workflow_progress: list[str] = []
         self._running = False
+        if hasattr(self.daemon, "dynamic_workflow_runner"):
+            self.daemon.dynamic_workflow_runner._on_step_update = self._on_workflow_step_update
+
+    def _on_workflow_step_update(self, step_exec: Any) -> None:
+        line = step_exec.format_line()
+        with self._state_lock:
+            if step_exec.index == 1 and step_exec.retries == 0:
+                self._workflow_progress = [line]
+            else:
+                self._workflow_progress.append(line)
+                if len(self._workflow_progress) > 20:
+                    self._workflow_progress = self._workflow_progress[-20:]
+            self._last_message = line
+        self._emit_snapshot(self.get_snapshot(), None)
 
     def start(self) -> None:
         with self._state_lock:
@@ -197,6 +213,7 @@ class AgentController:
             hits = self._cached_hits
             cached_yt = self._cached_yt_hits
             cached_mail = self._cached_mail_hits
+            wf_progress = tuple(self._workflow_progress)
         return UISnapshot(
             phase=self.daemon.settings.phase,
             kill_switch_label=self.daemon.kill_switch_label,
@@ -234,6 +251,7 @@ class AgentController:
             pending_tasks=pending,
             last_message=last_msg,
             recent_logs=logs,
+            workflow_progress=wf_progress,
         )
 
     def submit(

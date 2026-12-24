@@ -404,6 +404,13 @@ class AgentTrayPanel(QWidget):
         self._log_view.setVisible(False)
         root.addWidget(self._log_view)
 
+        self._wf_progress_view = QPlainTextEdit()
+        self._wf_progress_view.setObjectName("WorkflowProgressView")
+        self._wf_progress_view.setReadOnly(True)
+        self._wf_progress_view.setFixedHeight(84)
+        self._wf_progress_view.setVisible(False)
+        root.addWidget(self._wf_progress_view)
+
         self._status_line = QLabel("Ready")
         self._status_line.setProperty("class", "Mono")
         self._status_line.setWordWrap(True)
@@ -645,6 +652,16 @@ class AgentTrayPanel(QWidget):
                 self._status_dot.setStyleSheet(f"color: {ACCENT_ACTIVE}; font-size: 11px;")
             else:
                 self._status_dot.setStyleSheet(f"color: {ACCENT_IDLE}; font-size: 11px;")
+
+            if snap.workflow_progress:
+                self._wf_progress_view.setPlainText("\n".join(snap.workflow_progress))
+                if not self._wf_progress_view.isVisible():
+                    self._wf_progress_view.setVisible(True)
+                    self.adjustSize()
+            elif self._wf_progress_view.isVisible():
+                self._wf_progress_view.clear()
+                self._wf_progress_view.setVisible(False)
+                self.adjustSize()
 
             self._status_line.setText(snap.last_message)
             self._hk_badge.setText(
