@@ -163,24 +163,32 @@ def build_youtube_to_whatsapp_steps(
                 guard.release(key)
             return StepOutcome(ok=False, summary="", error="Cancelled before composing WhatsApp draft.")
         try:
-            ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
+            try:
+                ok, info, verified = fill_draft_fn(chat, msg_text, contact_name, cancel_event=cancel)  # type: ignore[call-arg]
+            except TypeError:
+                ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
         except Exception as exc:
             # Uncertain outcome: keep reservation to prevent duplicate draft on retry.
             return StepOutcome(
                 ok=False,
                 summary="",
-                error=f"WhatsApp draft outcome uncertain after error: {exc}",
+                error=f"WhatsApp draft outcome uncertain after error: {exc}. Please inspect WhatsApp Web.",
                 recoverable=False,
             )
         if not ok:
             low_info = (info or "").lower()
-            uncertain = "timed out" in low_info or "timeout" in low_info or "aborted" in low_info
+            uncertain = any(
+                tok in low_info for tok in ("timed out", "timeout", "aborted", "uncertain", "cancelled")
+            )
             if guard is not None and key and not uncertain:
                 guard.release(key)
+            err_msg = info or "Failed to compose WhatsApp message."
+            if uncertain and "inspect whatsapp web" not in low_info:
+                err_msg = f"{err_msg} Please inspect WhatsApp Web."
             return StepOutcome(
                 ok=False,
                 summary="",
-                error=info or "Failed to compose WhatsApp message.",
+                error=err_msg,
                 recoverable=False,
             )
         if not verified:

@@ -103,7 +103,8 @@ class BrowserTransport(Protocol):
         self,
         cmd: str,
         params: dict[str, Any],
-        timeout_sec: float = 12.0,
+        timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]: ...
 
 

@@ -57,7 +57,8 @@ class BrowserGatewayDriver:
 
     def fill_draft(self, bound: BoundChat, message: str, provenance: str,
                    consumed_untrusted_data: bool, used_llm: bool = True,
-                   before_dispatch: Callable[[], None] | None = None) -> BrowserBridgeResult:
+                   before_dispatch: Callable[[], None] | None = None,
+                   cancel_event=None) -> BrowserBridgeResult:
         # Re-search the bound alias immediately before confirmation. Never select a
         # different result here; changed/ambiguous state aborts this confirmation.
         origin = ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT
@@ -95,15 +96,40 @@ class BrowserGatewayDriver:
         try:
             if before_dispatch is not None:
                 before_dispatch()
-            response = self._bridge._transport.send_command("whatsapp.fill_draft", {
+            if cancel_event is not None and cancel_event.is_set():
+                self._bridge._policy._audit.update_external_review_state(review_id, "CANCELLED", "cancelled-before-draft-fill")
+                return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                    "Cancelled before transmitting WhatsApp draft command.", chats=(chat,))
+            draft_params = {
                 "chat_id": chat.chat_id, "search_alias": bound.alias,
                 "expected_display_name": chat.display_name,
                 "expected_snippet": chat.last_message_snippet,
                 "message": message,
-            }, timeout_sec=self._bridge._settings.request_timeout_sec)
+            }
+            try:
+                response = self._bridge._transport.send_command(
+                    "whatsapp.fill_draft",
+                    draft_params,
+                    timeout_sec=self._bridge._settings.request_timeout_sec,
+                    cancel_event=cancel_event,
+                )
+            except TypeError:
+                response = self._bridge._transport.send_command(
+                    "whatsapp.fill_draft",
+                    draft_params,
+                    timeout_sec=self._bridge._settings.request_timeout_sec,
+                )
         except Exception:
             self._bridge._policy._audit.update_external_review_state(review_id, "ABORTED", "approved-but-dispatch-aborted")
             raise
+        if response.get("cancelled") or response.get("uncertain"):
+            self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "cancelled-or-timeout-in-flight")
+            return BrowserBridgeResult(
+                False,
+                PolicyDecision.ABORTED_TOCTOU.value,
+                f"Draft fill outcome uncertain: {response.get('error', 'interrupted while awaiting browser response')} Please inspect WhatsApp Web.",
+                chats=(chat,),
+            )
         if response.get("blind_spot") or response.get("incognito"):
             self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value, "aborted-privacy-guard")
             return BrowserBridgeResult(False, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value,

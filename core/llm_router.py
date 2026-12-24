@@ -1008,13 +1008,14 @@ class LocalLLMRouter:
                 )
                 return res.ok, list(res.chats), res.message
 
-            def _fill_draft(_chat, msg_text: str, alias: str):
+            def _fill_draft(_chat, msg_text: str, alias: str, cancel_event=None):
                 gw_res = self._boundary_gateway.execute_draft_plan(
                     alias,
                     msg_text,
                     original_prompt=original_user_prompt or f"{alias} {msg_text}",
                     consumed_untrusted_data=False,
                     provenance="Deterministic YouTube watch URL (draft-only).",
+                    cancel_event=cancel_event,
                 )
                 payload = gw_res.get("results", {})
                 info = payload.get("message", "") if isinstance(payload, dict) else str(payload)

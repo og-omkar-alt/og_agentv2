@@ -246,7 +246,7 @@ class BoundaryGateway:
 
     def execute(self, intent: Intent | Mapping[str, object], *, original_prompt: str = "",
                 used_llm: bool = True, consumed_untrusted_data: bool = False,
-                provenance: str = "direct user request") -> dict[str, object]:
+                provenance: str = "direct user request", cancel_event=None) -> dict[str, object]:
         self._checkpoint("before_approval")
         if isinstance(intent, Intent):
             operation, params = intent.operation, intent.params
@@ -318,7 +318,9 @@ class BoundaryGateway:
                     if bound is None or created is None or time.monotonic() - created > 60:
                         raise ValueError("unknown, expired, or already used chat binding")
                     res = self._browser.fill_draft(bound, str(validated["message"]), provenance,
-                        consumed_untrusted_data, used_llm, before_dispatch=lambda: self._checkpoint("before_dispatch"))
+                        consumed_untrusted_data, used_llm,
+                        before_dispatch=lambda: self._checkpoint("before_dispatch"),
+                        cancel_event=cancel_event)
                     result, decision, reason = {"message": res.message}, res.decision, res.message
                     operation_ok = res.ok
                 else:
@@ -340,10 +342,11 @@ class BoundaryGateway:
         return {"ok": operation_ok, "decision": decision, "results": result}
 
     def execute_draft_plan(self, alias: str, message: str, *, original_prompt: str,
-                           consumed_untrusted_data: bool = False, provenance: str = "direct user request") -> dict[str, object]:
+                           consumed_untrusted_data: bool = False, provenance: str = "direct user request",
+                           cancel_event=None) -> dict[str, object]:
         """Gateway decomposition: one read op followed by one independently gated send-effect op."""
         found = self.execute({"operation": "web_whatsapp.search_chats", "params": {"alias": alias}},
-                             original_prompt=original_prompt, used_llm=True)
+                             original_prompt=original_prompt, used_llm=True, cancel_event=cancel_event)
         if not found["ok"]:
             return found
         results = found.get("results")
@@ -353,7 +356,8 @@ class BoundaryGateway:
                     "results": {"message": "WhatsApp search returned no gateway chat binding; no draft was attempted."}}
         return self.execute({"operation": "web_whatsapp.fill_draft", "params": {"bound_id": bound_id, "message": message}},
                             original_prompt=original_prompt, used_llm=True,
-                            consumed_untrusted_data=consumed_untrusted_data, provenance=provenance)
+                            consumed_untrusted_data=consumed_untrusted_data, provenance=provenance,
+                            cancel_event=cancel_event)
 
     def run(self, request: str) -> dict[str, object]:
         planned = self.plan(request)
