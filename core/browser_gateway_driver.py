@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Callable
+
+
+class DraftDispatchStatus(str, Enum):
+    COMPLETED = "COMPLETED"
+    UNCERTAIN = "UNCERTAIN"
+    NOT_DISPATCHED = "NOT_DISPATCHED"
 
 from core.models import ActionOrigin, ActionRequest, EffectType, ExecutionTier, PolicyDecision
 from skills.browser_bridge import BrowserBridgeResult, BrowserBridgeSkill, WebWhatsAppChat, filter_bound_whatsapp_chats, verify_alias_in_user_prompt
@@ -87,13 +94,15 @@ class BrowserGatewayDriver:
         tier = ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM
         if cancel_event is not None and cancel_event.is_set():
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                "Cancelled before WhatsApp destination revalidation.", chats=(bound.chat,))
+                "Cancelled before WhatsApp destination revalidation.", chats=(bound.chat,),
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         fresh = self._bridge.search_whatsapp_chats(
             bound.alias, origin=origin, tier=tier, cancel_event=cancel_event
         )
         if cancel_event is not None and cancel_event.is_set():
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                "Cancelled during WhatsApp destination revalidation.", chats=fresh.chats)
+                "Cancelled during WhatsApp destination revalidation.", chats=fresh.chats,
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         fresh_named = [c for c in fresh.chats
                        if c.display_name.casefold() == bound.chat.display_name.casefold()]
         same_binding = next((c for c in fresh_named if c.chat_id == bound.chat.chat_id), None)
@@ -102,7 +111,8 @@ class BrowserGatewayDriver:
         # same unambiguous destination; duplicate names require the old binding.
         if not fresh.ok or (same_binding is None and len(fresh_named) != 1):
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                "Destination changed after lookup. Aborted; search and confirm again.", chats=fresh.chats)
+                "Destination changed after lookup. Aborted; search and confirm again.", chats=fresh.chats,
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         chat = same_binding or fresh_named[0]
         snippet = chat.last_message_snippet or "(no preview)"
         envelope = (
@@ -120,7 +130,8 @@ class BrowserGatewayDriver:
             "approved-confirmation-complete" if pol.allowed else "blocked-or-denied",
         )
         if not pol.allowed:
-            return BrowserBridgeResult(False, pol.decision.value, f"[{pol.decision.value}] {pol.reason}", chats=(chat,))
+            return BrowserBridgeResult(False, pol.decision.value, f"[{pol.decision.value}] {pol.reason}", chats=(chat,),
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         # The extension independently re-reads the active header and aborts on a
         # mismatch immediately before filling. It has no Send/Enter code path.
         try:
@@ -129,7 +140,8 @@ class BrowserGatewayDriver:
             if cancel_event is not None and cancel_event.is_set():
                 self._bridge._policy._audit.update_external_review_state(review_id, "CANCELLED", "cancelled-before-draft-fill")
                 return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                    "Cancelled before transmitting WhatsApp draft command.", chats=(chat,))
+                    "Cancelled before transmitting WhatsApp draft command.", chats=(chat,),
+                    dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
             draft_params = {
                 "chat_id": chat.chat_id, "search_alias": bound.alias,
                 "expected_display_name": chat.display_name,
@@ -152,22 +164,32 @@ class BrowserGatewayDriver:
         except Exception:
             self._bridge._policy._audit.update_external_review_state(review_id, "ABORTED", "approved-but-dispatch-aborted")
             raise
-        if response.get("cancelled") or response.get("uncertain"):
+        if response.get("cancelled") or response.get("uncertain") or response.get("timed_out"):
             self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "cancelled-or-timeout-in-flight")
             return BrowserBridgeResult(
                 False,
                 PolicyDecision.ABORTED_TOCTOU.value,
                 f"Outcome uncertain. Please inspect WhatsApp Web. ({response.get('error', 'interrupted while awaiting browser response')})",
                 chats=(chat,),
+                dispatch_status=DraftDispatchStatus.UNCERTAIN.value,
             )
         if response.get("blind_spot") or response.get("incognito"):
             self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value, "aborted-privacy-guard")
             return BrowserBridgeResult(False, PolicyDecision.DENY_PRIVACY_BLIND_SPOT.value,
-                "[DENY_PRIVACY_BLIND_SPOT] Browser privacy guard blocked the fill.", chats=(chat,), blind_spot=True)
+                "[DENY_PRIVACY_BLIND_SPOT] Browser privacy guard blocked the fill.", chats=(chat,), blind_spot=True,
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         if not response.get("ok"):
             self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.ABORTED_TOCTOU.value, "aborted-before-draft-fill")
+            # Fail closed as UNCERTAIN unless transport explicitly reported not_dispatched.
+            d_status = (
+                DraftDispatchStatus.NOT_DISPATCHED.value
+                if response.get("not_dispatched")
+                else DraftDispatchStatus.UNCERTAIN.value
+            )
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                f"Draft fill aborted: {response.get('error', 'bridge failure')}", chats=(chat,))
+                f"Draft fill aborted: {response.get('error', 'bridge failure')}", chats=(chat,),
+                dispatch_status=d_status)
         self._bridge._policy._audit.update_external_review_state(review_id, pol.decision.value, "draft-filled-not-sent")
         return BrowserBridgeResult(True, pol.decision.value,
-            f"Filled draft for {chat.display_name}. Review it in WhatsApp Web; it was not sent.", chats=(chat,))
+            f"Filled draft for {chat.display_name}. Review it in WhatsApp Web; it was not sent.", chats=(chat,),
+            dispatch_status=DraftDispatchStatus.COMPLETED.value)

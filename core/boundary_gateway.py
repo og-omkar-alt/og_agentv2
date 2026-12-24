@@ -323,7 +323,10 @@ class BoundaryGateway:
                         consumed_untrusted_data, used_llm,
                         before_dispatch=lambda: self._checkpoint("before_dispatch"),
                         cancel_event=cancel_event)
-                    result, decision, reason = {"message": res.message}, res.decision, res.message
+                    result, decision, reason = {
+                        "message": res.message,
+                        "dispatch_status": res.dispatch_status,
+                    }, res.decision, res.message
                     operation_ok = res.ok
                 else:
                     raise PermissionError("operation/effect mismatch")
@@ -350,12 +353,19 @@ class BoundaryGateway:
         found = self.execute({"operation": "web_whatsapp.search_chats", "params": {"alias": alias}},
                              original_prompt=original_prompt, used_llm=True, cancel_event=cancel_event)
         if not found["ok"]:
-            return found
+            raw_res = found.get("results")
+            msg = raw_res.get("message", "WhatsApp lookup failed.") if isinstance(raw_res, dict) else str(raw_res)
+            return {
+                "ok": False,
+                "decision": found.get("decision", "DENY_POLICY"),
+                "results": {"message": msg, "dispatch_status": "NOT_DISPATCHED"},
+            }
         results = found.get("results")
         bound_id = results.get("bound_id") if isinstance(results, dict) else None
         if not isinstance(bound_id, str) or not bound_id:
             return {"ok": False, "decision": "DENY_POLICY",
-                    "results": {"message": "WhatsApp search returned no gateway chat binding; no draft was attempted."}}
+                    "results": {"message": "WhatsApp search returned no gateway chat binding; no draft was attempted.",
+                                "dispatch_status": "NOT_DISPATCHED"}}
         return self.execute({"operation": "web_whatsapp.fill_draft", "params": {"bound_id": bound_id, "message": message}},
                             original_prompt=original_prompt, used_llm=True,
                             consumed_untrusted_data=consumed_untrusted_data, provenance=provenance,

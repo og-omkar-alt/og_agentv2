@@ -92,6 +92,7 @@ class BrowserBridgeResult:
     chats: tuple[WebWhatsAppChat, ...] = ()
     mail_messages: tuple[MailMessage, ...] = ()
     blind_spot: bool = False
+    dispatch_status: str = ""
 
 
 class BrowserTransport(Protocol):
