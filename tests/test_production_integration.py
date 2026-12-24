@@ -189,6 +189,9 @@ def test_workflow_timeout_does_not_retry_still_running_worker() -> None:
         [StepDef("s1", "Slow side effect", "browser", _stuck_non_cooperative, timeout_sec=0.06, max_retries=3)],
     )
     release.set()
+    deadline = time.monotonic() + 1.0
+    while runner.has_outstanding_workers() and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert not rep.ok
     # Crucial safety invariant: must NOT retry while previous worker may still be running!
     assert calls["count"] == 1

@@ -140,10 +140,10 @@ def test_workflow_engine_retry_timeout_cancel_and_var_validation() -> None:
     )
     assert not t_report.ok and "timed out" in t_report.failure_reason.lower()
 
-    # Cancellation
+    # Cancellation (on a fresh runner so the non-cooperative timeout thread above stays isolated)
     ev = threading.Event()
     ev.set()
-    c_report = runner.run(
+    c_report = DynamicWorkflowRunner().run(
         "Cancel demo",
         [StepDef("s1", "Never runs", "browser", lambda *_: StepOutcome(True, "ok", True))],
         cancel_event=ev,
