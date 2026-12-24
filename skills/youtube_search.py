@@ -196,6 +196,62 @@ class YouTubeSearchSkill:
         )
         return parse_youtube_search_html(html, limit=limit)
 
+    def select_video(
+        self,
+        videos: list[YouTubeVideo],
+        *,
+        channel: str | None = None,
+        title_keywords: list[str] | None = None,
+        position: int | None = None,
+    ) -> tuple[YouTubeVideo | None, list[YouTubeVideo], str]:
+        """Select a single canonical watch-URL video by position, channel, or title keywords.
+
+        Returns (selected_or_none, candidates, status_message).
+        Never returns a search-results URL and never guesses when multiple matches tie ambiguously.
+        """
+        valid: list[YouTubeVideo] = []
+        for v in videos:
+            try:
+                validate_youtube_watch_url(v.url)
+                valid.append(v)
+            except ValueError:
+                continue
+        if not valid:
+            return None, [], "No valid canonical YouTube watch URLs found."
+
+        if position is not None:
+            if 1 <= position <= len(valid):
+                chosen = valid[position - 1]
+                return chosen, [chosen], f"Selected video #{position}: {chosen.title}"
+            return None, valid, f"Requested position #{position} is out of range (1..{len(valid)})."
+
+        candidates = list(valid)
+        if channel and channel.strip():
+            ch_low = channel.strip().lower()
+            ch_matches = [v for v in candidates if ch_low in v.channel.lower()]
+            if not ch_matches:
+                return None, valid, f"No video matched channel '{channel}'."
+            candidates = ch_matches
+
+        if title_keywords:
+            kws = [k.strip().lower() for k in title_keywords if k.strip()]
+            if kws:
+                scored = [
+                    (sum(1 for k in kws if k in v.title.lower() or k in v.channel.lower()), v)
+                    for v in candidates
+                ]
+                max_score = max(s for s, _ in scored)
+                if max_score == 0:
+                    return None, candidates, "No video title matched the requested keywords."
+                top = [v for s, v in scored if s == max_score]
+                if len(top) == 1:
+                    return top[0], top, f"Selected video: {top[0].title}"
+                return None, top, f"Ambiguous: {len(top)} videos matched equally. Please clarify."
+
+        if len(candidates) == 1:
+            return candidates[0], candidates, f"Selected video: {candidates[0].title}"
+        return None, candidates, f"Ambiguous: {len(candidates)} candidate videos found. Please specify channel, title, or position."
+
     def open_video(self, url: str) -> tuple[bool, str]:
         try:
             safe_url = validate_youtube_watch_url(url)
