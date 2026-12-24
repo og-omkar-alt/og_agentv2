@@ -308,3 +308,55 @@ def test_nested_mutable_extras_isolation_after_timeout() -> None:
     allow_mutate.set()
     assert done.wait(timeout=1.5)
     assert rep.variables.extras == {"nested": {"items": ["orig"], "flag": False}}
+
+
+def test_cancel_during_final_revalidation_releases_reservation_to_available() -> None:
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    video_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    daemon.youtube.search = lambda _q, limit=5: [  # type: ignore[method-assign]
+        YouTubeVideo("aaaaaaaaaaa", "Striver Linked List", "Striver", "12:00", video_url)
+    ]
+
+    cancel = threading.Event()
+    cmds: list[str] = []
+    search_calls = {"n": 0}
+
+    class _RevalidationCancelTransport:
+        is_connected = True
+
+        def send_command(self, cmd: str, params: dict, timeout_sec: float | None = None, cancel_event=None) -> dict:
+            cmds.append(cmd)
+            if cmd == "whatsapp.search_chats":
+                search_calls["n"] += 1
+                if search_calls["n"] == 3:
+                    # 3rd search is final destination revalidation inside BrowserGatewayDriver.fill_draft
+                    cancel.set()
+                return {
+                    "ok": True,
+                    "chats": [{"chat_id": "wa:1", "display_name": "Nimish Rao", "last_message_snippet": "hi"}],
+                }
+            return {"ok": True, "draft_filled": True}
+
+    daemon.browser_bridge._transport = _RevalidationCancelTransport()
+    try:
+        rep = daemon.run_youtube_to_whatsapp_draft(
+            topic="linked list",
+            contact_name="Nimish",
+            channel="Striver",
+            original_user_prompt="Search YouTube for linked list and send link to Nimish on WhatsApp",
+            cancel_event=cancel,
+        )
+        assert not rep.ok
+        assert cmds.count("whatsapp.fill_draft") == 0
+        key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
+            "whatsapp", "Nimish Rao", video_url
+        )
+        # Pre-dispatch cancel MUST release reservation back to AVAILABLE!
+        assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.AVAILABLE
+    finally:
+        daemon.shutdown()
