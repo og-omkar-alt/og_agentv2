@@ -224,6 +224,37 @@ class DuplicateSendGuard:
             self._in_flight_keys.clear()
 
 
+class _LinkedCancelEvent:
+    """Cancellation view that observes parent cancel immediately while remaining per-attempt settable."""
+
+    def __init__(self, attempt: threading.Event, parent: threading.Event) -> None:
+        self._attempt = attempt
+        self._parent = parent
+
+    def set(self) -> None:
+        self._attempt.set()
+
+    def clear(self) -> None:
+        self._attempt.clear()
+
+    def is_set(self) -> bool:
+        return self._attempt.is_set() or self._parent.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while not self.is_set():
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._attempt.wait(timeout=min(0.02, rem))
+            else:
+                self._attempt.wait(timeout=0.02)
+        return True
+
+
 class DynamicWorkflowRunner:
     """Executes ordered multi-app workflow steps with dependencies, retries, timeouts, and verification."""
 
@@ -280,13 +311,14 @@ class DynamicWorkflowRunner:
         attempt_cancel = threading.Event()
         if cancel_event.is_set():
             attempt_cancel.set()
+        linked_cancel = _LinkedCancelEvent(attempt_cancel, cancel_event)
         # Isolated per-attempt copy so a timed-out worker cannot mutate the
         # TaskReport's exposed WorkflowVariables after timeout/return.
         attempt_vars = variables.copy()
 
         def _worker() -> None:
             try:
-                result_box.append(step.fn(attempt_vars, attempt_cancel))
+                result_box.append(step.fn(attempt_vars, linked_cancel))  # type: ignore[arg-type]
             except Exception as exc:
                 error_box.append(exc)
 
