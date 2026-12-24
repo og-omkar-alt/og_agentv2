@@ -1,10 +1,12 @@
 """Reusable multi-app workflow builders composing existing skills with full verification."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import inspect
 import threading
 from typing import Any, Callable
 
+from core.browser_gateway_driver import DraftDispatchStatus
 from core.workflow_engine import (
     DynamicWorkflowRunner,
     ReservationState,
@@ -15,6 +17,16 @@ from core.workflow_engine import (
 )
 from skills.browser_bridge import WebWhatsAppChat, filter_bound_whatsapp_chats
 from skills.youtube_search import YouTubeSearchSkill, YouTubeVideo, validate_youtube_watch_url
+
+
+@dataclass(frozen=True)
+class DraftCallResult:
+    """Explicit structured result carrying dispatch state without error-text inference."""
+
+    ok: bool
+    info: str
+    verified: bool
+    dispatch_status: DraftDispatchStatus
 
 
 def _accepts_cancel_event(fn: Callable[..., Any]) -> bool:
@@ -185,9 +197,9 @@ def build_youtube_to_whatsapp_steps(
             return StepOutcome(ok=False, summary="", error="Cancelled before composing WhatsApp draft.")
         try:
             if _accepts_cancel_event(fill_draft_fn):
-                ok, info, verified = fill_draft_fn(chat, msg_text, contact_name, cancel_event=cancel)  # type: ignore[call-arg]
+                raw_res = fill_draft_fn(chat, msg_text, contact_name, cancel_event=cancel)  # type: ignore[call-arg]
             else:
-                ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
+                raw_res = fill_draft_fn(chat, msg_text, contact_name)
         except Exception as exc:
             # Uncertain outcome: keep reservation to prevent duplicate draft on retry.
             return StepOutcome(
@@ -196,6 +208,37 @@ def build_youtube_to_whatsapp_steps(
                 error=f"Outcome uncertain. Please inspect WhatsApp Web. ({exc})",
                 recoverable=False,
             )
+
+        if isinstance(raw_res, DraftCallResult):
+            ok, info, verified, d_status = raw_res.ok, raw_res.info, raw_res.verified, raw_res.dispatch_status
+            if d_status == DraftDispatchStatus.NOT_DISPATCHED:
+                if guard is not None and key:
+                    guard.release(key)
+                return StepOutcome(
+                    ok=False,
+                    summary="",
+                    error=info or "Draft was not dispatched.",
+                    recoverable=False,
+                )
+            if d_status == DraftDispatchStatus.UNCERTAIN or not ok or not verified:
+                # Retain IN_FLIGHT for any UNCERTAIN or unverified dispatch.
+                err_msg = info or "Draft outcome could not be verified."
+                if "outcome uncertain. please inspect whatsapp web." not in err_msg.lower():
+                    err_msg = f"Outcome uncertain. Please inspect WhatsApp Web. ({err_msg})"
+                return StepOutcome(ok=False, summary="", error=err_msg, recoverable=False)
+            if guard is not None and key:
+                guard.commit(key)
+            if cancel.is_set():
+                return StepOutcome(
+                    ok=False,
+                    summary="",
+                    error="Outcome uncertain. Please inspect WhatsApp Web. (Draft completed after cancellation was requested.)",
+                    recoverable=False,
+                )
+            return StepOutcome(ok=True, summary=info or "Draft composed and verified.", verified=True)
+
+        # Legacy 3-tuple fallback for simple unit-test callbacks (never infers NOT_DISPATCHED from text).
+        ok, info, verified = raw_res
         if not ok:
             low_info = (info or "").lower()
             uncertain = any(
@@ -206,14 +249,8 @@ def build_youtube_to_whatsapp_steps(
             err_msg = info or "Failed to compose WhatsApp message."
             if uncertain and "outcome uncertain. please inspect whatsapp web." not in low_info:
                 err_msg = f"Outcome uncertain. Please inspect WhatsApp Web. ({err_msg})"
-            return StepOutcome(
-                ok=False,
-                summary="",
-                error=err_msg,
-                recoverable=False,
-            )
+            return StepOutcome(ok=False, summary="", error=err_msg, recoverable=False)
         if not verified:
-            # Keep reservation if message may have been composed without verification.
             return StepOutcome(
                 ok=False,
                 summary="",

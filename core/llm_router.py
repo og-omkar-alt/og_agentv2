@@ -1009,6 +1009,9 @@ class LocalLLMRouter:
                 return res.ok, list(res.chats), res.message
 
             def _fill_draft(_chat, msg_text: str, alias: str, cancel_event=None):
+                from core.browser_gateway_driver import DraftDispatchStatus
+                from core.workflow_pipelines import DraftCallResult
+
                 gw_res = self._boundary_gateway.execute_draft_plan(
                     alias,
                     msg_text,
@@ -1020,7 +1023,14 @@ class LocalLLMRouter:
                 payload = gw_res.get("results", {})
                 info = payload.get("message", "") if isinstance(payload, dict) else str(payload)
                 ok = bool(gw_res.get("ok"))
-                return ok, info, ok
+                raw_ds = payload.get("dispatch_status", "") if isinstance(payload, dict) else ""
+                if raw_ds == DraftDispatchStatus.COMPLETED.value and ok:
+                    d_status = DraftDispatchStatus.COMPLETED
+                elif raw_ds == DraftDispatchStatus.NOT_DISPATCHED.value:
+                    d_status = DraftDispatchStatus.NOT_DISPATCHED
+                else:
+                    d_status = DraftDispatchStatus.UNCERTAIN
+                return DraftCallResult(ok=ok, info=info, verified=ok, dispatch_status=d_status)
 
             report = run_youtube_to_whatsapp(
                 youtube=self._youtube,
