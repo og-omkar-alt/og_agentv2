@@ -29,24 +29,33 @@ def build_youtube_to_whatsapp_steps(
     original_user_prompt: str = "",
     used_llm: bool = False,
     runner: DynamicWorkflowRunner | None = None,
+    browser_timeout_sec: float = 35.0,
+    confirm_timeout_sec: float = 45.0,
 ) -> list[StepDef]:
-    """Build verified 6-step YouTube -> WhatsApp workflow (draft-only safe by default)."""
+    """Build ordered, verified steps for transferring a YouTube link to WhatsApp (draft-only)."""
     guard = runner.duplicate_guard if runner is not None else None
     found_videos: list[YouTubeVideo] = []
     chosen_chat_box: list[WebWhatsAppChat] = []
+    compose_timeout_sec = max(float(browser_timeout_sec) + float(confirm_timeout_sec) + 10.0, 90.0)
 
-    def _search_yt(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _search_yt(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before YouTube search.")
         try:
             vids = youtube.search(topic, limit=5)
         except Exception as exc:
             return StepOutcome(ok=False, summary="", error=f"YouTube search failed: {exc}", recoverable=True)
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled during YouTube search.")
         if not vids:
             return StepOutcome(ok=False, summary="", error=f"No YouTube videos found for '{topic}'.")
         found_videos.clear()
         found_videos.extend(vids)
         return StepOutcome(ok=True, summary=f"YouTube searched ({len(vids)} results)", verified=True)
 
-    def _identify_video(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _identify_video(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before video selection.")
         chosen, candidates, msg = youtube.select_video(
             found_videos,
             channel=channel,
@@ -68,7 +77,9 @@ def build_youtube_to_whatsapp_steps(
             outputs={"video_title": chosen.title, "video_url": chosen.url},
         )
 
-    def _verify_url(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _verify_url(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before URL verification.")
         try:
             safe_url = validate_youtube_watch_url(v.video_url)
         except ValueError as exc:
@@ -76,8 +87,12 @@ def build_youtube_to_whatsapp_steps(
         v.set("video_url", safe_url)
         return StepOutcome(ok=True, summary=f"Canonical video URL captured: {safe_url}", verified=True)
 
-    def _open_and_search_wa(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _open_and_search_wa(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before WhatsApp lookup.")
         ok, chats, err = search_chats_fn(contact_name)
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled during WhatsApp lookup.")
         if not ok:
             return StepOutcome(ok=False, summary="", error=err or "WhatsApp Web search failed.", recoverable=True)
         bound = filter_bound_whatsapp_chats(
@@ -110,39 +125,79 @@ def build_youtube_to_whatsapp_steps(
             outputs={"contact_name": bound[0].display_name},
         )
 
-    def _verify_contact(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _verify_contact(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before contact verification.")
         if not chosen_chat_box or chosen_chat_box[0].display_name != v.contact_name:
             return StepOutcome(ok=False, summary="", error="Contact binding lost before compose step.")
         return StepOutcome(ok=True, summary=f"Contact verified: {v.contact_name}", verified=True)
 
-    def _fill_and_verify(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _fill_and_verify(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before composing WhatsApp draft.")
         chat = chosen_chat_box[0]
         msg_text = f"{message_prefix.strip()} {v.video_url}".strip() if message_prefix.strip() else v.video_url
+        key = ""
         if guard is not None:
             key = guard.make_key("whatsapp", chat.display_name, msg_text)
-            if guard.already_sent(key):
+            if not guard.reserve(key):
                 return StepOutcome(
                     ok=True,
-                    summary="Skipped duplicate send (already drafted/sent).",
+                    summary="Skipped duplicate send (already in-flight or drafted).",
                     verified=True,
                 )
-        ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
+        if cancel.is_set():
+            if guard is not None and key:
+                guard.release(key)
+            return StepOutcome(ok=False, summary="", error="Cancelled before composing WhatsApp draft.")
+        try:
+            ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
+        except Exception as exc:
+            # Uncertain outcome: keep reservation to prevent duplicate draft on retry.
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error=f"WhatsApp draft outcome uncertain after error: {exc}",
+                recoverable=False,
+            )
         if not ok:
-            return StepOutcome(ok=False, summary="", error=info or "Failed to compose WhatsApp message.")
+            low_info = (info or "").lower()
+            uncertain = "timed out" in low_info or "timeout" in low_info or "aborted" in low_info
+            if guard is not None and key and not uncertain:
+                guard.release(key)
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error=info or "Failed to compose WhatsApp message.",
+                recoverable=False,
+            )
         if not verified:
-            return StepOutcome(ok=False, summary="", error="Composer/message could not be verified.")
-        if guard is not None:
-            guard.mark_sent(guard.make_key("whatsapp", chat.display_name, msg_text))
+            # Keep reservation if message may have been composed without verification.
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Composer/message could not be verified.",
+                recoverable=False,
+            )
+        if guard is not None and key:
+            guard.commit(key)
+        if cancel.is_set():
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Draft completed after cancellation was requested; please inspect WhatsApp Web.",
+                recoverable=False,
+            )
         return StepOutcome(ok=True, summary=info or "Draft composed and verified.", verified=True)
 
     return [
-        StepDef("yt_search", "YouTube opened and searched", "youtube_search", _search_yt, max_retries=1),
-        StepDef("yt_select", "Video identified", "youtube_search", _identify_video, depends_on=("yt_search",)),
-        StepDef("yt_url", "Video URL captured", "youtube_search", _verify_url, depends_on=("yt_select",)),
-        StepDef("wa_open", "WhatsApp opened", "browser_bridge", _open_and_search_wa, depends_on=("yt_url",), max_retries=1),
-        StepDef("wa_contact", "Contact verified", "browser_bridge", _verify_contact, depends_on=("wa_open",)),
+        StepDef("yt_search", "YouTube opened and searched", "youtube_search", _search_yt, max_retries=1, timeout_sec=15.0),
+        StepDef("yt_select", "Video identified", "youtube_search", _identify_video, depends_on=("yt_search",), timeout_sec=5.0),
+        StepDef("yt_url", "Video URL captured", "youtube_search", _verify_url, depends_on=("yt_select",), timeout_sec=5.0),
+        StepDef("wa_open", "WhatsApp opened", "browser_bridge", _open_and_search_wa, depends_on=("yt_url",), max_retries=0, timeout_sec=max(float(browser_timeout_sec) + 5.0, 40.0)),
+        StepDef("wa_contact", "Contact verified", "browser_bridge", _verify_contact, depends_on=("wa_open",), timeout_sec=5.0),
         StepDef("wa_compose", "Message composed and verified", "browser_bridge", _fill_and_verify,
-                depends_on=("wa_contact",), requires_authorization=True),
+                depends_on=("wa_contact",), requires_authorization=True, timeout_sec=compose_timeout_sec),
     ]
 
 
@@ -162,6 +217,8 @@ def run_youtube_to_whatsapp(
     authorized: bool = False,
     runner: DynamicWorkflowRunner | None = None,
     cancel_event: threading.Event | None = None,
+    browser_timeout_sec: float = 35.0,
+    confirm_timeout_sec: float = 45.0,
 ) -> TaskReport:
     wf_runner = runner or DynamicWorkflowRunner()
     steps = build_youtube_to_whatsapp_steps(
@@ -177,6 +234,8 @@ def run_youtube_to_whatsapp(
         original_user_prompt=original_user_prompt,
         used_llm=used_llm,
         runner=wf_runner,
+        browser_timeout_sec=browser_timeout_sec,
+        confirm_timeout_sec=confirm_timeout_sec,
     )
     return wf_runner.run(
         instruction=f"Search YouTube for '{topic}' and send link to '{contact_name}' on WhatsApp",

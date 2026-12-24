@@ -330,6 +330,8 @@ class AgentDaemon:
             authorized=True,
             runner=self.dynamic_workflow_runner,
             cancel_event=cancel_event,
+            browser_timeout_sec=self.settings.browser_bridge.request_timeout_sec,
+            confirm_timeout_sec=self.settings.confirm_timeout_sec,
         )
 
     def handle_command(self, raw: str) -> str:
