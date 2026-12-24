@@ -643,6 +643,7 @@ class LocalLLMRouter:
         ollama_chat_fn: Callable[..., str] = _default_ollama_chat,
         now_fn: Callable[[], datetime] | None = None,
         boundary_gateway: BoundaryGateway | None = None,
+        workflow_runner: Any = None,
     ) -> None:
         self._settings = settings
         self._endpoint = validate_loopback_endpoint(settings.endpoint)
@@ -655,10 +656,12 @@ class LocalLLMRouter:
         self._mail = mail_reader or ReadOnlyMailSkill()
         self._whatsapp = whatsapp or WhatsAppBridgeSkill()
         self._browser_bridge = browser_bridge
+        self._workflow_runner = workflow_runner
         self._ipc_planner = boundary_gateway is not None
         self._boundary_gateway = boundary_gateway or BoundaryGateway(
             PROJECT_ROOT, policy._audit, browser_driver=BrowserGatewayDriver(browser_bridge) if browser_bridge else None,
             policy=policy, memory_path=PROJECT_ROOT / "data" / "approved_memory.json",
+            local_finder=local_finder,
         )
         self._vram_probe = vram_probe_fn
         self._loaded_models_fn = loaded_models_fn
@@ -709,9 +712,13 @@ class LocalLLMRouter:
             return None, v, "Prompt cannot be empty."
 
         # A caller-supplied Ollama function is a test/provider injection. The
-        # production path always uses the isolated gateway planner subprocess.
+        # production path always uses the isolated gateway planner subprocess,
+        # with deterministic fast-paths for unambiguous local file queries.
         if not self._ipc_planner or self._ollama_chat is not _default_ollama_chat:
             return self._route_prompt_injected(cleaned)
+        det = self._try_deterministic_production_route(cleaned)
+        if det is not None:
+            return det, self._vram_probe(), "OK"
         try:
             plan = self._boundary_gateway.plan(cleaned)
         except (URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
@@ -732,6 +739,39 @@ class LocalLLMRouter:
         if plan["operation"] == "memory.approve_entry":
             return RoutedIntent("gateway.memory.approve_entry", dict(plan["params"])), vram_status, "OK"
         return None, vram_status, "Planner operation was not registered."
+
+    @staticmethod
+    def _try_deterministic_production_route(prompt: str) -> RoutedIntent | None:
+        """Fast-path unambiguous local file queries and YouTube->WhatsApp draft requests."""
+        low = prompt.strip().lower()
+        # YouTube -> WhatsApp draft-only workflow pattern
+        if ("youtube" in low or re.search(r"\byt\b", low)) and "whatsapp" in low and re.search(r"\b(?:send|share|draft)\b", low):
+            m_yt = re.search(
+                r"(?:search|find)\s+(?:youtube|yt)\s+for\s+(.+?)\s+(?:and\s+)?(?:send|share|draft)\b",
+                prompt,
+                re.IGNORECASE,
+            )
+            m_to = re.search(r"\bto\s+([A-Za-z0-9 _.-]{2,40}?)(?:\s+on\s+whatsapp\b|$)", prompt, re.IGNORECASE)
+            if m_yt and m_to:
+                topic = m_yt.group(1).strip()
+                contact = m_to.group(1).strip()
+                if topic and contact:
+                    return RoutedIntent(
+                        "workflow.youtube_to_whatsapp",
+                        {"topic": topic, "contact_name": contact},
+                    )
+        # Clear local file search pattern (does not hijack general chat/mail/whatsapp)
+        has_find_verb = bool(re.search(r"\b(?:find|locate|search|open)\b", low))
+        has_file_cue = bool(
+            re.search(
+                r"\b(?:excel|xlsx|xls|csv|pdf|docx|pptx|ppt|presentation|slides|resume|timetable|downloaded|folder|cpp|c\+\+|dsa)\b",
+                low,
+            )
+        )
+        has_other_app = bool(re.search(r"\b(?:youtube|yt|whatsapp|gmail|mail|email|chatgpt|gemini|instagram)\b", low))
+        if has_find_verb and has_file_cue and not has_other_app:
+            return parse_deterministic_file_query(prompt)
+        return None
 
     def _route_prompt_injected(self, cleaned: str) -> tuple[RoutedIntent | None, VRAMStatus, str]:
         vram_ok, vram_status, vram_msg = self.check_vram_gate()
@@ -899,6 +939,63 @@ class LocalLLMRouter:
                     f"StayAwake={ka['stay_awake_active']} | Indexed={lf['indexed_total']} | "
                     f"Mail={ml['configured']} | WA Contacts={wa['contacts_count']} | Model={self._settings.model}"
                 ),
+                latency_ms=_ms(),
+                vram_free_mb=vram_free_mb,
+                parsed_params=dict(p),
+            )
+
+        if intent == "workflow.youtube_to_whatsapp":
+            from core.workflow_pipelines import run_youtube_to_whatsapp
+
+            topic = str(p.get("topic") or "").strip()
+            contact = str(p.get("contact_name") or "").strip()
+            if not topic or not contact:
+                return RouterExecutionResult(
+                    False, used_llm, intent, PolicyDecision.DENY_POLICY.value,
+                    "YouTube -> WhatsApp requires both topic and contact name.", _ms(), vram_free_mb=vram_free_mb,
+                )
+            if self._browser_bridge is None:
+                return RouterExecutionResult(
+                    False, used_llm, intent, PolicyDecision.DENY_POLICY.value,
+                    "Browser bridge is unavailable for WhatsApp Web draft.", _ms(), vram_free_mb=vram_free_mb,
+                )
+
+            def _search_chats(alias: str):
+                res = self._browser_bridge.search_whatsapp_chats(
+                    alias, origin=origin, tier=tier,
+                )
+                return res.ok, list(res.chats), res.message
+
+            def _fill_draft(_chat, msg_text: str, alias: str):
+                gw_res = self._boundary_gateway.execute_draft_plan(
+                    alias,
+                    msg_text,
+                    original_prompt=original_user_prompt or f"{alias} {msg_text}",
+                    consumed_untrusted_data=False,
+                    provenance="Deterministic YouTube watch URL (draft-only).",
+                )
+                payload = gw_res.get("results", {})
+                info = payload.get("message", "") if isinstance(payload, dict) else str(payload)
+                ok = bool(gw_res.get("ok"))
+                return ok, info, ok
+
+            report = run_youtube_to_whatsapp(
+                youtube=self._youtube,
+                topic=topic,
+                contact_name=contact,
+                search_chats_fn=_search_chats,
+                fill_draft_fn=_fill_draft,
+                original_user_prompt=original_user_prompt,
+                used_llm=used_llm,
+                authorized=True,
+                runner=self._workflow_runner,
+            )
+            return RouterExecutionResult(
+                ok=report.ok,
+                used_llm=used_llm,
+                intent=intent,
+                decision=report.status.value,
+                message=report.format_progress(),
                 latency_ms=_ms(),
                 vram_free_mb=vram_free_mb,
                 parsed_params=dict(p),

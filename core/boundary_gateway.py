@@ -146,7 +146,8 @@ class BoundaryGateway:
                  checkpoint_hook: Callable[[str], None] | None = None, planner_timeout: float = 70.0,
                  browser_driver: BrowserGatewayDriver | None = None, policy=None,
                  memory_path: str | Path | None = None,
-                 planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b"):
+                 planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b",
+                 local_finder=None):
         self._root = Path(root).resolve()
         self._audit = audit
         self._kill = kill_switch or KillSwitch()
@@ -164,6 +165,7 @@ class BoundaryGateway:
         self._bound_created: dict[str, float] = {}
         self._policy = policy
         self._memory = MemoryStore(memory_path or (self._root / ".agent_memory.json"))
+        self._local_finder = local_finder
         if browser_driver is not None:
             self._schemas.update({
                 "web_whatsapp.search_chats": OperationSchema.load({"name": "web_whatsapp.search_chats", "effects": ["read_only_web"], "driver": "browser_bridge", "parameters": [{"name": "alias", "kind": "string", "max_length": 60}]}),
@@ -263,7 +265,23 @@ class BoundaryGateway:
         try:
             if schema.driver == "local_file" and schema.effects == ("read_only_local",):
                 self._checkpoint("before_dispatch")
-                result = self.__file_driver.search(str(validated["query"]), int(validated["limit"]))
+                if self._local_finder is not None:
+                    q = str(validated["query"])
+                    lim = int(validated["limit"])
+                    hits = self._local_finder.search(query=q, limit=lim)
+                    if not hits and q.strip():
+                        hits = self._local_finder.fallback_search(query=q, limit=lim)
+                    result = [
+                        {
+                            "name": h.filename,
+                            "path": h.path,
+                            "preview": "[Pointer-only sensitive document]" if h.is_sensitive else h.snippet,
+                            "source": h.source,
+                        }
+                        for h in hits
+                    ]
+                else:
+                    result = self.__file_driver.search(str(validated["query"]), int(validated["limit"]))
                 decision, reason = "ALLOW", "gateway validated read-only local operation"
                 operation_ok = True
             elif schema.driver == "browser_bridge" and self._browser is not None:
