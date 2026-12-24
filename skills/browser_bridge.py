@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import inspect
 import json
 import os
 from pathlib import Path
@@ -724,10 +725,13 @@ class BrowserBridgeSkill:
         origin: ActionOrigin = ActionOrigin.USER_DIRECT,
         tier: ExecutionTier = ExecutionTier.TIER_1_UIA_DOM,
         consumed_untrusted_data: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> BrowserBridgeResult:
         cleaned_alias = _clean_dom_text(recipient_alias, max_len=60)
         if not cleaned_alias:
             return BrowserBridgeResult(False, PolicyDecision.DENY_POLICY.value, "Recipient name cannot be empty.")
+        if cancel_event is not None and cancel_event.is_set():
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value, "Cancelled before WhatsApp lookup.")
 
         req = ActionRequest(
             skill="web_whatsapp",
@@ -751,11 +755,35 @@ class BrowserBridgeSkill:
             )
 
         capped = max(1, min(int(limit), 8))
-        resp = self._transport.send_command(
-            "whatsapp.search_chats",
-            {"query": cleaned_alias, "limit": capped},
-            timeout_sec=self._settings.request_timeout_sec,
-        )
+        send_fn = self._transport.send_command
+        accepts_cancel = False
+        try:
+            sig = inspect.signature(send_fn)
+            accepts_cancel = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "cancel_event"
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cancel = False
+        if accepts_cancel:
+            resp = send_fn(
+                "whatsapp.search_chats",
+                {"query": cleaned_alias, "limit": capped},
+                timeout_sec=self._settings.request_timeout_sec,
+                cancel_event=cancel_event,
+            )
+        else:
+            resp = send_fn(
+                "whatsapp.search_chats",
+                {"query": cleaned_alias, "limit": capped},
+                timeout_sec=self._settings.request_timeout_sec,
+            )
+        if resp.get("cancelled"):
+            return BrowserBridgeResult(
+                False,
+                PolicyDecision.ABORTED_TOCTOU.value,
+                resp.get("error", "Cancelled during WhatsApp lookup."),
+            )
         if resp.get("blind_spot") or resp.get("incognito"):
             return BrowserBridgeResult(
                 ok=False,

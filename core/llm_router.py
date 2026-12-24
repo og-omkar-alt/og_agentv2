@@ -1002,9 +1002,9 @@ class LocalLLMRouter:
                     "Browser bridge is unavailable for WhatsApp Web draft.", _ms(), vram_free_mb=vram_free_mb,
                 )
 
-            def _search_chats(alias: str):
+            def _search_chats(alias: str, cancel_event=None):
                 res = self._browser_bridge.search_whatsapp_chats(
-                    alias, origin=origin, tier=tier,
+                    alias, origin=origin, tier=tier, cancel_event=cancel_event,
                 )
                 return res.ok, list(res.chats), res.message
 

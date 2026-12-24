@@ -1,6 +1,7 @@
 """Gateway-owned adapter for the existing privacy-scrubbed browser bridge."""
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -15,19 +16,40 @@ class BoundChat:
     original_prompt: str
 
 
+def _accepts_cancel_event(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "cancel_event" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class BrowserGatewayDriver:
     """No planner-facing method performs more than one browser effect."""
 
     def __init__(self, bridge: BrowserBridgeSkill):
         self._bridge = bridge
 
-    def search_chats(self, alias: str, original_prompt: str, used_llm: bool) -> tuple[BrowserBridgeResult, BoundChat | None]:
+    def search_chats(self, alias: str, original_prompt: str, used_llm: bool,
+                     cancel_event=None) -> tuple[BrowserBridgeResult, BoundChat | None]:
         if used_llm and not verify_alias_in_user_prompt(alias, original_prompt):
             return BrowserBridgeResult(False, PolicyDecision.DENY_POLICY.value,
                 f"Blocked by Strict Parameter Binding: recipient '{alias}' did not appear in your original prompt."), None
+        if cancel_event is not None and cancel_event.is_set():
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                "Cancelled before WhatsApp chat lookup."), None
         res = self._bridge.search_whatsapp_chats(
             alias, origin=ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT,
             tier=ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM,
+            cancel_event=cancel_event,
         )
         if not res.ok:
             return res, None
@@ -63,7 +85,15 @@ class BrowserGatewayDriver:
         # different result here; changed/ambiguous state aborts this confirmation.
         origin = ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT
         tier = ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM
-        fresh = self._bridge.search_whatsapp_chats(bound.alias, origin=origin, tier=tier)
+        if cancel_event is not None and cancel_event.is_set():
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                "Cancelled before WhatsApp destination revalidation.", chats=(bound.chat,))
+        fresh = self._bridge.search_whatsapp_chats(
+            bound.alias, origin=origin, tier=tier, cancel_event=cancel_event
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
+                "Cancelled during WhatsApp destination revalidation.", chats=fresh.chats)
         fresh_named = [c for c in fresh.chats
                        if c.display_name.casefold() == bound.chat.display_name.casefold()]
         same_binding = next((c for c in fresh_named if c.chat_id == bound.chat.chat_id), None)
@@ -106,14 +136,14 @@ class BrowserGatewayDriver:
                 "expected_snippet": chat.last_message_snippet,
                 "message": message,
             }
-            try:
+            if _accepts_cancel_event(self._bridge._transport.send_command):
                 response = self._bridge._transport.send_command(
                     "whatsapp.fill_draft",
                     draft_params,
                     timeout_sec=self._bridge._settings.request_timeout_sec,
                     cancel_event=cancel_event,
                 )
-            except TypeError:
+            else:
                 response = self._bridge._transport.send_command(
                     "whatsapp.fill_draft",
                     draft_params,
@@ -127,7 +157,7 @@ class BrowserGatewayDriver:
             return BrowserBridgeResult(
                 False,
                 PolicyDecision.ABORTED_TOCTOU.value,
-                f"Draft fill outcome uncertain: {response.get('error', 'interrupted while awaiting browser response')} Please inspect WhatsApp Web.",
+                f"Outcome uncertain. Please inspect WhatsApp Web. ({response.get('error', 'interrupted while awaiting browser response')})",
                 chats=(chat,),
             )
         if response.get("blind_spot") or response.get("incognito"):

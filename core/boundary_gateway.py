@@ -287,7 +287,9 @@ class BoundaryGateway:
             elif schema.driver == "browser_bridge" and self._browser is not None:
                 if operation == "web_whatsapp.search_chats" and schema.effects == ("read_only_web",):
                     self._checkpoint("before_dispatch")
-                    res, bound = self._browser.search_chats(str(validated["alias"]), original_prompt, used_llm)
+                    res, bound = self._browser.search_chats(
+                        str(validated["alias"]), original_prompt, used_llm, cancel_event=cancel_event
+                    )
                     if bound is None:
                         result, decision, reason = {"message": res.message, "chats": [c.__dict__ for c in res.chats]}, res.decision, res.message
                     else:

@@ -1,6 +1,7 @@
 """Reusable multi-app workflow builders composing existing skills with full verification."""
 from __future__ import annotations
 
+import inspect
 import threading
 from typing import Any, Callable
 
@@ -14,6 +15,23 @@ from core.workflow_engine import (
 )
 from skills.browser_bridge import WebWhatsAppChat, filter_bound_whatsapp_chats
 from skills.youtube_search import YouTubeSearchSkill, YouTubeVideo, validate_youtube_watch_url
+
+
+def _accepts_cancel_event(fn: Callable[..., Any]) -> bool:
+    """Pre-invocation signature check (avoids unsafe TypeError retry after side effects)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "cancel_event" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def build_youtube_to_whatsapp_steps(
@@ -91,7 +109,10 @@ def build_youtube_to_whatsapp_steps(
     def _open_and_search_wa(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
         if cancel.is_set():
             return StepOutcome(ok=False, summary="", error="Cancelled before WhatsApp lookup.")
-        ok, chats, err = search_chats_fn(contact_name)
+        if _accepts_cancel_event(search_chats_fn):
+            ok, chats, err = search_chats_fn(contact_name, cancel_event=cancel)  # type: ignore[call-arg]
+        else:
+            ok, chats, err = search_chats_fn(contact_name)
         if cancel.is_set():
             return StepOutcome(ok=False, summary="", error="Cancelled during WhatsApp lookup.")
         if not ok:
@@ -163,16 +184,16 @@ def build_youtube_to_whatsapp_steps(
                 guard.release(key)
             return StepOutcome(ok=False, summary="", error="Cancelled before composing WhatsApp draft.")
         try:
-            try:
+            if _accepts_cancel_event(fill_draft_fn):
                 ok, info, verified = fill_draft_fn(chat, msg_text, contact_name, cancel_event=cancel)  # type: ignore[call-arg]
-            except TypeError:
+            else:
                 ok, info, verified = fill_draft_fn(chat, msg_text, contact_name)
         except Exception as exc:
             # Uncertain outcome: keep reservation to prevent duplicate draft on retry.
             return StepOutcome(
                 ok=False,
                 summary="",
-                error=f"WhatsApp draft outcome uncertain after error: {exc}. Please inspect WhatsApp Web.",
+                error=f"Outcome uncertain. Please inspect WhatsApp Web. ({exc})",
                 recoverable=False,
             )
         if not ok:
@@ -183,8 +204,8 @@ def build_youtube_to_whatsapp_steps(
             if guard is not None and key and not uncertain:
                 guard.release(key)
             err_msg = info or "Failed to compose WhatsApp message."
-            if uncertain and "inspect whatsapp web" not in low_info:
-                err_msg = f"{err_msg} Please inspect WhatsApp Web."
+            if uncertain and "outcome uncertain. please inspect whatsapp web." not in low_info:
+                err_msg = f"Outcome uncertain. Please inspect WhatsApp Web. ({err_msg})"
             return StepOutcome(
                 ok=False,
                 summary="",
@@ -196,7 +217,7 @@ def build_youtube_to_whatsapp_steps(
             return StepOutcome(
                 ok=False,
                 summary="",
-                error="Composer/message could not be verified.",
+                error="Outcome uncertain. Please inspect WhatsApp Web. (Composer/message could not be verified.)",
                 recoverable=False,
             )
         if guard is not None and key:
@@ -205,7 +226,7 @@ def build_youtube_to_whatsapp_steps(
             return StepOutcome(
                 ok=False,
                 summary="",
-                error="Draft completed after cancellation was requested; please inspect WhatsApp Web.",
+                error="Outcome uncertain. Please inspect WhatsApp Web. (Draft completed after cancellation was requested.)",
                 recoverable=False,
             )
         return StepOutcome(ok=True, summary=info or "Draft composed and verified.", verified=True)

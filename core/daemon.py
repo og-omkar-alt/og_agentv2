@@ -295,11 +295,12 @@ class AgentDaemon:
     ):
         """Dispatch the verified 6-step YouTube -> WhatsApp draft-only workflow."""
 
-        def _search_chats(alias: str):
+        def _search_chats(alias: str, cancel_event=None):
             res = self.browser_bridge.search_whatsapp_chats(
                 alias,
                 origin=ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT,
                 tier=ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM,
+                cancel_event=cancel_event,
             )
             return res.ok, list(res.chats), res.message
 
