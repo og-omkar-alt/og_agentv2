@@ -59,6 +59,26 @@ class WorkflowVariables:
             return val if val else default
         return self.extras.get(key, default)
 
+    def copy(self) -> "WorkflowVariables":
+        return WorkflowVariables(
+            video_url=self.video_url,
+            video_title=self.video_title,
+            contact_name=self.contact_name,
+            file_path=self.file_path,
+            source_response=self.source_response,
+            target_conversation=self.target_conversation,
+            extras=dict(self.extras),
+        )
+
+    def apply_from(self, other: "WorkflowVariables") -> None:
+        self.video_url = other.video_url
+        self.video_title = other.video_title
+        self.contact_name = other.contact_name
+        self.file_path = other.file_path
+        self.source_response = other.source_response
+        self.target_conversation = other.target_conversation
+        self.extras = dict(other.extras)
+
 
 @dataclass(frozen=True)
 class StepOutcome:
@@ -259,10 +279,13 @@ class DynamicWorkflowRunner:
         attempt_cancel = threading.Event()
         if cancel_event.is_set():
             attempt_cancel.set()
+        # Isolated per-attempt copy so a timed-out worker cannot mutate the
+        # TaskReport's exposed WorkflowVariables after timeout/return.
+        attempt_vars = variables.copy()
 
         def _worker() -> None:
             try:
-                result_box.append(step.fn(variables, attempt_cancel))
+                result_box.append(step.fn(attempt_vars, attempt_cancel))
             except Exception as exc:
                 error_box.append(exc)
 
@@ -323,7 +346,10 @@ class DynamicWorkflowRunner:
             )
         if not result_box:
             return StepOutcome(ok=False, summary="", error="Step returned no result.")
-        return result_box[0]
+        outcome = result_box[0]
+        if outcome.ok:
+            variables.apply_from(attempt_vars)
+        return outcome
 
     def run(
         self,
