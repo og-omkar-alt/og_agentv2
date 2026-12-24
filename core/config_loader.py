@@ -18,7 +18,7 @@ class LocalFinderSettings:
     ocr_max_cpu_percent: float = 60.0
     ocr_sleep_sec: float = 0.15
     custom_roots: dict[str, list[str]] = field(
-        default_factory=lambda: {"downloads": [], "local_files": [], "whatsapp": []}
+        default_factory=lambda: {"downloads": [], "local_files": [], "whatsapp": [], "projects": []}
     )
 
 
@@ -169,6 +169,7 @@ def load_settings(path: str | Path = "config/settings.yaml") -> AgentSettings:
         "downloads": [str(p) for p in raw_roots.get("downloads", [])],
         "local_files": [str(p) for p in raw_roots.get("local_files", [])],
         "whatsapp": [str(p) for p in raw_roots.get("whatsapp", [])],
+        "projects": [str(p) for p in raw_roots.get("projects", [])],
     }
 
     raw_procs = ps.get(

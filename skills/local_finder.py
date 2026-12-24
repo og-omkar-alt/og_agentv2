@@ -16,14 +16,17 @@ from typing import Any, Callable
 import zipfile
 
 from core.config_loader import LocalFinderSettings
-from core.file_index import IndexedFileMeta, LocalFileIndex, SearchHit
+from core.file_index import FolderHit, IndexedFileMeta, LocalFileIndex, SearchHit, clean_natural_query_tokens, normalize_ext_filter
 from core.models import ExecutionTier
 from core.pii_scrubber import SCRUB_VERSION, scrub_for_index
 from skills.base import BaseSkill, SkillResult
 
-TEXT_EXTS = frozenset({".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".log"})
+CODE_EXTS = frozenset({".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".py", ".js", ".ts", ".java", ".html", ".css"})
+TEXT_EXTS = frozenset({".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".log"}) | CODE_EXTS
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
-SUPPORTED_EXTS = TEXT_EXTS | IMAGE_EXTS | {".pdf", ".docx", ".xlsx"}
+SUPPORTED_EXTS = TEXT_EXTS | IMAGE_EXTS | {".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".ppt"}
+MAX_PPTX_XML_BYTES = 2 * 1024 * 1024
+MAX_PPTX_SLIDES = 60
 
 # Sensitive secret file denylist (never index plaintext credential stores or exports)
 SENSITIVE_FILENAME_PATTERNS = (
@@ -328,6 +331,37 @@ def _extract_xlsx_text(path: Path) -> tuple[str, str]:
         return "", "error"
 
 
+def _extract_pptx_text(path: Path) -> tuple[str, str]:
+    """Extract slide text from .pptx via bounded zip reads + XXE-safe XML."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            slide_names = sorted(
+                n for n in zf.namelist()
+                if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+            )[:MAX_PPTX_SLIDES]
+            if not slide_names:
+                return "", "ok"
+            chunks: list[str] = []
+            total_bytes = 0
+            for sname in slide_names:
+                remaining = MAX_PPTX_XML_BYTES - total_bytes
+                if remaining <= 0:
+                    break
+                raw = _read_zip_member_bounded(zf, sname, remaining)
+                total_bytes += len(raw)
+                root = _safe_parse_xml(raw)
+                texts = [
+                    t.text.strip()
+                    for t in root.iter()
+                    if (t.tag.endswith("}t") or t.tag == "t") and t.text and t.text.strip()
+                ]
+                if texts:
+                    chunks.append(" ".join(texts))
+            return "\n".join(chunks), "ok"
+    except Exception:
+        return "", "error"
+
+
 def _extract_pdf_text(path: Path) -> tuple[str, str]:
     """Extract text from PDF via optional pypdf; returns ('', 'dep_missing') if pypdf absent."""
     try:
@@ -441,6 +475,7 @@ def discover_default_source_roots(
         "downloads": _existing(downloads),
         "local_files": _existing(local_files),
         "whatsapp": _existing(wa_candidates),
+        "projects": _existing([Path(p) for p in custom.get("projects", [])]),
     }
 
 
@@ -521,6 +556,10 @@ class LocalFinderSkill(BaseSkill):
 
         if ext == ".xlsx":
             txt, status = _extract_xlsx_text(path)
+            return txt, False, False, status
+
+        if ext == ".pptx":
+            txt, status = _extract_pptx_text(path)
             return txt, False, False, status
 
         if ext == ".pdf":
@@ -637,6 +676,7 @@ class LocalFinderSkill(BaseSkill):
                                 ocr_used=ocr_used,
                                 extract_status=extract_status,
                                 scrub_version=SCRUB_VERSION,
+                                ctime_ns=int(getattr(st, "st_ctime_ns", st.st_mtime_ns)),
                             )
                             self._index.upsert(meta, scrubbed.indexed_body)
                             indexed += 1
@@ -669,6 +709,7 @@ class LocalFinderSkill(BaseSkill):
         ext: str | None = None,
         date_filter: str | None = None,
         now_dt: datetime | None = None,
+        date_field: str = "mtime",
     ) -> list[SearchHit]:
         return self._index.search(
             query=query,
@@ -677,7 +718,120 @@ class LocalFinderSkill(BaseSkill):
             ext=ext,
             date_filter=date_filter,
             now_dt=now_dt,
+            date_field=date_field,
         )
+
+    def search_folders(
+        self,
+        query: str,
+        enabled_sources: list[str] | None = None,
+        ext: str | None = None,
+        limit: int = 8,
+    ) -> list[FolderHit]:
+        """Find directories whose path/name or contained files match the query."""
+        return self._index.search_folders(
+            query=query,
+            sources=enabled_sources,
+            ext=ext,
+            limit=limit,
+        )
+
+    def fallback_search(
+        self,
+        query: str,
+        enabled_sources: list[str] | None = None,
+        ext: str | None = None,
+        limit: int = 8,
+    ) -> list[SearchHit]:
+        """Live filename/path fallback scan across approved roots when the index misses."""
+        tokens = [t.lower() for t in clean_natural_query_tokens(query)]
+        ext_list = set(normalize_ext_filter(ext))
+        if not tokens and not ext_list:
+            return []
+        roots_by_source = self._roots_provider()
+        chosen = enabled_sources or list(roots_by_source.keys())
+        hits: list[SearchHit] = []
+        for source in chosen:
+            for root in roots_by_source.get(source, []):
+                for fp in self._iter_files(root, self._settings.max_depth):
+                    if is_secret_filename(fp):
+                        continue
+                    fp_ext = fp.suffix.lower()
+                    if ext_list and fp_ext not in ext_list:
+                        continue
+                    combined = str(fp).lower()
+                    if tokens and not all(tok in combined for tok in tokens):
+                        continue
+                    try:
+                        st = fp.stat()
+                    except OSError:
+                        continue
+                    hits.append(
+                        SearchHit(
+                            path=str(fp.resolve()),
+                            filename=fp.name,
+                            source=source,
+                            doc_tags=(),
+                            is_sensitive=False,
+                            snippet=f"Fallback match in {fp.parent.name}",
+                            score=-25.0 if all(t in fp.name.lower() for t in tokens) else 0.0,
+                            mtime_ns=st.st_mtime_ns,
+                            ctime_ns=int(getattr(st, "st_ctime_ns", st.st_mtime_ns)),
+                        )
+                    )
+        hits.sort(key=lambda h: (h.score, -h.mtime_ns))
+        return hits[: max(1, min(int(limit), 20))]
+
+    def open_file(self, file_path: str) -> SkillResult:
+        """Open a verified local file with its default Windows application."""
+        raw = str(file_path).strip()
+        if not raw or is_unc_path(raw):
+            return SkillResult(ok=False, verified=False, message="Blocked: empty or UNC path.")
+        try:
+            resolved = str(Path(raw).resolve())
+        except OSError:
+            return SkillResult(ok=False, verified=False, message="Invalid file path.")
+        if is_unc_path(resolved) or not self._index.has_path(resolved):
+            return SkillResult(ok=False, verified=False, message="Blocked: path is not in the local file index.")
+        p = Path(resolved)
+        if not p.exists() or not p.is_file():
+            return SkillResult(ok=False, verified=False, message=f"File not found: {p.name}")
+        if sys.platform == "win32":
+            try:
+                os.startfile(resolved)  # type: ignore[attr-defined]
+                return SkillResult(ok=True, verified=True, message=f"Opened {p.name}")
+            except OSError as exc:
+                return SkillResult(ok=False, verified=False, message=f"Failed to open {p.name}: {exc}")
+        return SkillResult(ok=True, verified=True, message=f"Located: {p}")
+
+    def open_folder(self, folder_path: str) -> SkillResult:
+        """Open a verified local folder in File Explorer."""
+        raw = str(folder_path).strip()
+        if not raw or is_unc_path(raw):
+            return SkillResult(ok=False, verified=False, message="Blocked: empty or UNC path.")
+        try:
+            p = Path(raw).resolve()
+        except OSError:
+            return SkillResult(ok=False, verified=False, message="Invalid folder path.")
+        if is_unc_path(str(p)) or not p.exists() or not p.is_dir():
+            return SkillResult(ok=False, verified=False, message=f"Folder not found: {p}")
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(["explorer", str(p)])
+                return SkillResult(ok=True, verified=True, message=f"Opened folder: {p}")
+            except OSError as exc:
+                return SkillResult(ok=False, verified=False, message=f"Explorer failed: {exc}")
+        return SkillResult(ok=True, verified=True, message=f"Located folder: {p}")
+
+    @staticmethod
+    def format_search_results(hits: list[SearchHit], max_items: int = 8) -> str:
+        """Format ranked file search results as a concise numbered list with absolute paths."""
+        if not hits:
+            return "No matching files found."
+        lines = []
+        for idx, h in enumerate(hits[:max_items], 1):
+            lines.append(f"{idx}. {h.filename} ({h.source})\n   {h.path}")
+        return "\n".join(lines)
 
     def reveal_in_explorer(self, file_path: str) -> SkillResult:
         raw = str(file_path).strip()

@@ -17,9 +17,10 @@ MAX_EXTRACT_ERROR_RETRIES = 3
 _LAST_N_DAYS_RE = re.compile(r"^last_(\d{1,3})_days?$")
 
 _EXT_ALIASES: dict[str, tuple[str, ...]] = {
-    "excel": (".xlsx", ".csv"),
-    "spreadsheet": (".xlsx", ".csv"),
+    "excel": (".xlsx", ".xls", ".csv"),
+    "spreadsheet": (".xlsx", ".xls", ".csv"),
     "xlsx": (".xlsx",),
+    "xls": (".xls",),
     "csv": (".csv",),
     "pdf": (".pdf",),
     "word": (".docx",),
@@ -35,6 +36,12 @@ _EXT_ALIASES: dict[str, tuple[str, ...]] = {
     "photo": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
     "screenshot": (".png", ".jpg", ".jpeg", ".webp", ".bmp"),
     "text": (".txt", ".md", ".log"),
+    "cpp": (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp"),
+    "c++": (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp"),
+    "code": (".cpp", ".cc", ".c", ".h", ".hpp", ".py", ".js", ".ts", ".java"),
+    "python": (".py",),
+    "py": (".py",),
+    "java": (".java",),
 }
 
 
@@ -51,6 +58,7 @@ class IndexedFileMeta:
     ocr_used: bool
     extract_status: str = "ok"
     scrub_version: int = SCRUB_VERSION
+    ctime_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,16 @@ class SearchHit:
     snippet: str
     score: float
     mtime_ns: int = 0
+    ctime_ns: int = 0
+
+
+@dataclass(frozen=True)
+class FolderHit:
+    path: str
+    name: str
+    match_count: int
+    sample_files: tuple[str, ...]
+    source: str
 
 
 def normalize_ext_filter(ext: str | Iterable[str] | None) -> tuple[str, ...]:
@@ -264,6 +282,10 @@ class LocalFileIndex:
                 self._conn.execute(
                     "ALTER TABLE indexed_files ADD COLUMN error_count INTEGER NOT NULL DEFAULT 0;"
                 )
+            if "ctime_ns" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE indexed_files ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0;"
+                )
 
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_files_source ON indexed_files(source);"
@@ -344,8 +366,8 @@ class LocalFileIndex:
                     """
                     UPDATE indexed_files
                     SET source = ?, filename = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
-                        doc_tags = ?, is_sensitive = ?, ocr_used = ?, extract_status = ?,
-                        scrub_version = ?, error_count = ?, indexed_at = ?
+                        ctime_ns = ?, doc_tags = ?, is_sensitive = ?, ocr_used = ?,
+                        extract_status = ?, scrub_version = ?, error_count = ?, indexed_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -354,6 +376,7 @@ class LocalFileIndex:
                         meta.ext,
                         meta.size_bytes,
                         meta.mtime_ns,
+                        int(meta.ctime_ns),
                         tags_str,
                         1 if meta.is_sensitive else 0,
                         1 if meta.ocr_used else 0,
@@ -370,10 +393,10 @@ class LocalFileIndex:
                 cur = self._conn.execute(
                     """
                     INSERT INTO indexed_files (
-                        path, source, filename, ext, size_bytes, mtime_ns,
+                        path, source, filename, ext, size_bytes, mtime_ns, ctime_ns,
                         doc_tags, is_sensitive, ocr_used, extract_status,
                         scrub_version, error_count, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         meta.path,
@@ -382,6 +405,7 @@ class LocalFileIndex:
                         meta.ext,
                         meta.size_bytes,
                         meta.mtime_ns,
+                        int(meta.ctime_ns),
                         tags_str,
                         1 if meta.is_sensitive else 0,
                         1 if meta.ocr_used else 0,
@@ -428,10 +452,12 @@ class LocalFileIndex:
         ext: str | Iterable[str] | None = None,
         date_filter: str | None = None,
         now_dt: datetime | None = None,
+        date_field: str = "mtime",
     ) -> list[SearchHit]:
         fts_query = sanitize_fts5_query(query)
         ext_list = normalize_ext_filter(ext)
         after_ns, before_ns = resolve_date_filter(date_filter, now_dt=now_dt)
+        ts_col = "f.ctime_ns" if date_field == "ctime" else "f.mtime_ns"
 
         if not fts_query and not ext_list and after_ns is None and before_ns is None:
             return []
@@ -449,10 +475,10 @@ class LocalFileIndex:
             clauses.append(f"f.ext IN ({placeholders})")
             filter_params.extend(ext_list)
         if after_ns is not None:
-            clauses.append("f.mtime_ns >= ?")
+            clauses.append(f"{ts_col} >= ?")
             filter_params.append(after_ns)
         if before_ns is not None:
-            clauses.append("f.mtime_ns < ?")
+            clauses.append(f"{ts_col} < ?")
             filter_params.append(before_ns)
 
         capped_limit = max(1, min(int(limit), 50))
@@ -470,6 +496,7 @@ class LocalFileIndex:
                         f.source,
                         f.ext,
                         f.mtime_ns,
+                        f.ctime_ns,
                         f.doc_tags,
                         f.is_sensitive,
                         snippet(files_fts, 3, '[', ']', '...', 10) AS snip,
@@ -496,7 +523,7 @@ class LocalFileIndex:
                             sql, [cleaned_fts, *filter_params, capped_limit]
                         ).fetchall()
 
-                    # Parameterized LIKE fallback for underscore-joined filenames/USNs
+                    # Parameterized LIKE fallback for underscore-joined filenames/USNs and folder names
                     # HARD INVARIANT: never match against body when is_sensitive = 1
                     if not rows and cleaned_tokens:
                         like_clauses = list(clauses)
@@ -504,10 +531,11 @@ class LocalFileIndex:
                         for tok in cleaned_tokens[:6]:
                             pat = f"%{tok.lower()}%"
                             like_clauses.append(
-                                "(LOWER(f.filename) LIKE ? OR LOWER(f.doc_tags) LIKE ? "
+                                "(LOWER(f.filename) LIKE ? OR LOWER(f.path) LIKE ? "
+                                "OR LOWER(f.doc_tags) LIKE ? "
                                 "OR (f.is_sensitive = 0 AND LOWER(files_fts.body) LIKE ?))"
                             )
-                            like_params.extend([pat, pat, pat])
+                            like_params.extend([pat, pat, pat, pat])
                         where_like = "WHERE " + " AND ".join(like_clauses)
                         like_sql = f"""
                             SELECT
@@ -516,6 +544,7 @@ class LocalFileIndex:
                                 f.source,
                                 f.ext,
                                 f.mtime_ns,
+                                f.ctime_ns,
                                 f.doc_tags,
                                 f.is_sensitive,
                                 '' AS snip,
@@ -538,22 +567,29 @@ class LocalFileIndex:
                         f.source,
                         f.ext,
                         f.mtime_ns,
+                        f.ctime_ns,
                         f.doc_tags,
                         f.is_sensitive,
                         '' AS snip,
                         0.0 AS rank
                     FROM indexed_files f
                     {where_sql}
-                    ORDER BY f.mtime_ns DESC
+                    ORDER BY {ts_col} DESC
                     LIMIT ?
                 """
                 rows = self._conn.execute(sql, [*filter_params, capped_limit]).fetchall()
 
         hits: list[SearchHit] = []
+        q_low = query.strip().lower()
+        q_tokens = [t.lower() for t in clean_natural_query_tokens(query)]
         for r in rows:
             is_sens = bool(r["is_sensitive"])
             tags = tuple(t for t in str(r["doc_tags"]).split() if t)
             mtime_ns = int(r["mtime_ns"])
+            ctime_ns = int(r["ctime_ns"]) if "ctime_ns" in r.keys() else 0
+            fname = str(r["filename"])
+            fname_low = fname.lower()
+            stem_low = Path(fname).stem.lower()
             if is_sens:
                 snippet = "[Pointer-only sensitive document]"
             else:
@@ -562,19 +598,100 @@ class LocalFileIndex:
                     dt = datetime.fromtimestamp(mtime_ns / 1_000_000_000).strftime("%Y-%m-%d %H:%M")
                     snip = f"Modified {dt} ({r['ext']})"
                 snippet = snip
+            # Relevance boost: exact stem > all tokens in filename > partial filename > BM25
+            base_score = float(r["rank"])
+            if q_low and stem_low == q_low:
+                base_score -= 100.0
+            elif q_tokens and all(tok in fname_low for tok in q_tokens):
+                base_score -= 25.0
+            elif q_tokens:
+                base_score -= 5.0 * sum(1 for tok in q_tokens if tok in fname_low)
             hits.append(
                 SearchHit(
                     path=str(r["path"]),
-                    filename=str(r["filename"]),
+                    filename=fname,
                     source=str(r["source"]),
                     doc_tags=tags,
                     is_sensitive=is_sens,
                     snippet=snippet,
-                    score=float(r["rank"]),
+                    score=base_score,
                     mtime_ns=mtime_ns,
+                    ctime_ns=ctime_ns,
                 )
             )
+        if q_tokens or q_low:
+            hits.sort(key=lambda h: (h.score, -h.mtime_ns))
         return hits
+
+    def search_folders(
+        self,
+        query: str,
+        sources: Iterable[str] | None = None,
+        ext: str | Iterable[str] | None = None,
+        limit: int = 8,
+    ) -> list[FolderHit]:
+        """Find directories whose path/name or contained files match query keywords."""
+        tokens = [t.lower() for t in clean_natural_query_tokens(query)]
+        ext_list = normalize_ext_filter(ext)
+        if not tokens and not ext_list:
+            return []
+        source_list = [s for s in (sources or []) if s]
+        clauses: list[str] = []
+        params: list[object] = []
+        if source_list:
+            placeholders = ", ".join("?" for _ in source_list)
+            clauses.append(f"source IN ({placeholders})")
+            params.extend(source_list)
+        if ext_list:
+            placeholders = ", ".join("?" for _ in ext_list)
+            clauses.append(f"ext IN ({placeholders})")
+            params.extend(ext_list)
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                f"SELECT path, filename, source FROM indexed_files {where_sql}",
+                params,
+            ).fetchall()
+
+        buckets: dict[str, dict[str, object]] = {}
+        for r in rows:
+            p = Path(str(r["path"]))
+            parent = str(p.parent)
+            parent_low = parent.lower()
+            fname = str(r["filename"])
+            combined = f"{parent_low} {fname.lower()}"
+            if tokens and not all(tok in combined for tok in tokens):
+                continue
+            entry = buckets.get(parent)
+            if entry is None:
+                entry = {"name": p.parent.name, "source": str(r["source"]), "files": [], "count": 0}
+                buckets[parent] = entry
+            entry["count"] = int(entry["count"]) + 1  # type: ignore[arg-type]
+            files_list = entry["files"]
+            assert isinstance(files_list, list)
+            if len(files_list) < 5:
+                files_list.append(fname)
+
+        ranked = sorted(
+            buckets.items(),
+            key=lambda kv: (
+                -sum(1 for tok in tokens if tok in str(kv[1]["name"]).lower()),
+                -int(kv[1]["count"]),  # type: ignore[arg-type]
+                str(kv[0]).lower(),
+            ),
+        )
+        return [
+            FolderHit(
+                path=folder_path,
+                name=str(info["name"]),
+                match_count=int(info["count"]),  # type: ignore[arg-type]
+                sample_files=tuple(info["files"]),  # type: ignore[arg-type]
+                source=str(info["source"]),
+            )
+            for folder_path, info in ranked[: max(1, min(int(limit), 20))]
+        ]
 
     def stats(self) -> dict[str, int]:
         with self._lock:

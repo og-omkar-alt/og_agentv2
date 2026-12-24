@@ -37,6 +37,7 @@ local_finder:
     downloads: []
     local_files: []
     whatsapp: []
+    projects: []
 
 permission_supervisor:
   shadow_mode: true
