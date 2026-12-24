@@ -26,6 +26,8 @@ from core.storage import AuditStore
 from core.llm_router import LocalLLMRouter
 from core.boundary_gateway import BoundaryGateway, KillSwitch
 from core.browser_gateway_driver import BrowserGatewayDriver
+from core.workflow_engine import DynamicWorkflowRunner
+from core.workflow_pipelines import run_youtube_to_whatsapp
 from core.workflows import WorkflowEngine
 from skills.keep_awake import KeepAwakeSkill
 from skills.local_finder import LocalFinderSkill
@@ -127,12 +129,14 @@ class AgentDaemon:
             transport=browser_transport,
         )
         self.boundary_kill_switch = KillSwitch()
+        self.dynamic_workflow_runner = DynamicWorkflowRunner()
         self.boundary_gateway = BoundaryGateway(
             PROJECT_ROOT, self.audit, kill_switch=self.boundary_kill_switch,
             browser_driver=BrowserGatewayDriver(self.browser_bridge), policy=self.policy,
             memory_path=Path(self.settings.data_dir) / "approved_memory.json",
             planner_endpoint=self.settings.llm_router.endpoint, planner_model=self.settings.llm_router.model,
             planner_timeout=self.settings.llm_router.timeout_sec + 10.0,
+            local_finder=self.local_finder,
         )
         self.llm_router = LocalLLMRouter(
             settings=self.settings.llm_router,
@@ -146,6 +150,7 @@ class AgentDaemon:
             whatsapp=self.whatsapp,
             browser_bridge=self.browser_bridge,
             boundary_gateway=self.boundary_gateway,
+            workflow_runner=self.dynamic_workflow_runner,
         )
 
         self._exit_fn = exit_fn
@@ -276,6 +281,57 @@ class AgentDaemon:
                     finally:
                         self._kill_switch.stop()
 
+    def run_youtube_to_whatsapp_draft(
+        self,
+        *,
+        topic: str,
+        contact_name: str,
+        channel: str | None = None,
+        title_keywords: list[str] | None = None,
+        position: int | None = None,
+        original_user_prompt: str = "",
+        used_llm: bool = False,
+        cancel_event: threading.Event | None = None,
+    ):
+        """Dispatch the verified 6-step YouTube -> WhatsApp draft-only workflow."""
+
+        def _search_chats(alias: str):
+            res = self.browser_bridge.search_whatsapp_chats(
+                alias,
+                origin=ActionOrigin.LLM_PLANNER if used_llm else ActionOrigin.USER_DIRECT,
+                tier=ExecutionTier.TIER_3_LOCAL_LLM if used_llm else ExecutionTier.TIER_1_UIA_DOM,
+            )
+            return res.ok, list(res.chats), res.message
+
+        def _fill_draft(chat, msg_text: str, alias: str):
+            gw_res = self.boundary_gateway.execute_draft_plan(
+                alias,
+                msg_text,
+                original_prompt=original_user_prompt or f"{alias} {msg_text}",
+                consumed_untrusted_data=False,
+                provenance="Deterministic YouTube watch URL (no untrusted title/snippet interpolated).",
+            )
+            payload = gw_res.get("results", {})
+            info = payload.get("message", "") if isinstance(payload, dict) else str(payload)
+            ok = bool(gw_res.get("ok"))
+            return ok, info, ok
+
+        return run_youtube_to_whatsapp(
+            youtube=self.youtube,
+            topic=topic,
+            contact_name=contact_name,
+            search_chats_fn=_search_chats,
+            fill_draft_fn=_fill_draft,
+            channel=channel,
+            title_keywords=title_keywords,
+            position=position,
+            original_user_prompt=original_user_prompt,
+            used_llm=used_llm,
+            authorized=True,
+            runner=self.dynamic_workflow_runner,
+            cancel_event=cancel_event,
+        )
+
     def handle_command(self, raw: str) -> str:
         parts = raw.strip().split()
         if not parts:
@@ -303,6 +359,7 @@ class AgentDaemon:
                 "  ask <prompt>          - Route natural language via local 4B Ollama\n"
                 "  summarize <query>     - Offline 4B summary of non-sensitive file hits\n"
                 "  yt <query>            - Search YouTube (READ_ONLY_WEB, 0% GPU)\n"
+                "  yt-wa <contact> | <topic> [--channel <ch>] [--pos <n>] - Draft YouTube link in WhatsApp (draft-only)\n"
                 "  mail <query>          - Search inbox read-only (IMAP EXAMINE)\n"
                 "  wa <alias> <msg>      - Draft WhatsApp message (mandatory ASK)\n"
                 "  contacts              - List configured WhatsApp contact aliases\n"
@@ -517,6 +574,41 @@ class AgentDaemon:
             ok, msg = self.llm_router.summarize_search_hits(query, hits)
             prefix = "[SUMMARY]" if ok else "[SUMMARY_BLOCKED]"
             return f"{prefix} {msg}"
+
+        if cmd == "yt-wa" and args:
+            raw_arg = " ".join(args)
+            if "|" not in raw_arg:
+                return "Usage: yt-wa <contact> | <topic> [--channel <ch>] [--pos <n>]"
+            left, right = raw_arg.split("|", 1)
+            contact = left.strip()
+            topic_tokens = right.strip().split()
+            channel: str | None = None
+            position: int | None = None
+            topic_parts: list[str] = []
+            i = 0
+            while i < len(topic_tokens):
+                tok = topic_tokens[i]
+                if tok == "--channel" and i + 1 < len(topic_tokens):
+                    channel = topic_tokens[i + 1]
+                    i += 2
+                elif tok == "--pos" and i + 1 < len(topic_tokens) and topic_tokens[i + 1].isdigit():
+                    position = int(topic_tokens[i + 1])
+                    i += 2
+                else:
+                    topic_parts.append(tok)
+                    i += 1
+            topic = " ".join(topic_parts).strip()
+            if not contact or not topic:
+                return "Usage: yt-wa <contact> | <topic> [--channel <ch>] [--pos <n>]"
+            report = self.run_youtube_to_whatsapp_draft(
+                topic=topic,
+                contact_name=contact,
+                channel=channel,
+                position=position,
+                original_user_prompt=raw_arg,
+                used_llm=False,
+            )
+            return report.format_progress()
 
         if cmd == "yt" and args:
             from core.llm_router import RoutedIntent
