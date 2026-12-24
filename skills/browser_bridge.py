@@ -469,9 +469,12 @@ class LocalBrowserBridgeServer:
         cmd: str,
         params: dict[str, Any],
         timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if cmd in FORBIDDEN_SEND_COMMANDS or cmd not in ALLOWED_BRIDGE_COMMANDS:
             raise ValueError(f"Blocked forbidden browser bridge command: '{cmd}'")
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "cancelled": True, "error": "Cancelled before sending browser command."}
         with self._client_lock:
             conn = self._client_sock
         if conn is None:
@@ -492,8 +495,27 @@ class LocalBrowserBridgeServer:
                     {"id": req_id, "cmd": cmd, "params": params},
                     max_bytes=self._settings.max_frame_bytes,
                 )
-            if not ev.wait(timeout=wait_sec):
-                return {"ok": False, "error": f"Browser bridge timed out after {wait_sec:.0f}s."}
+            deadline = time.monotonic() + max(0.05, float(wait_sec))
+            while not ev.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "uncertain": True,
+                        "error": (
+                            "Cancellation requested while awaiting browser response; "
+                            "in-flight browser command outcome is uncertain."
+                        ),
+                    }
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {
+                        "ok": False,
+                        "timed_out": True,
+                        "uncertain": True,
+                        "error": f"Browser bridge timed out after {wait_sec:.0f}s.",
+                    }
+                ev.wait(timeout=min(0.05, remaining))
             return box[0] if box else {"ok": False, "error": "Empty browser bridge response."}
         except Exception as exc:
             return {"ok": False, "error": f"Browser bridge IPC failed: {exc}"}
