@@ -69,6 +69,7 @@ class StepOutcome:
     needs_clarification: bool = False
     clarification_prompt: str = ""
     recoverable: bool = False
+    worker_still_running: bool = False
     outputs: dict[str, Any] = field(default_factory=dict)
 
 
@@ -187,23 +188,62 @@ class DynamicWorkflowRunner:
     ) -> StepOutcome:
         result_box: list[StepOutcome] = []
         error_box: list[Exception] = []
+        # Per-attempt cooperative cancel event: signals timed-out worker to halt
+        # without mutating the caller's workflow-level cancel_event.
+        attempt_cancel = threading.Event()
+        if cancel_event.is_set():
+            attempt_cancel.set()
 
         def _worker() -> None:
             try:
-                result_box.append(step.fn(variables, cancel_event))
+                result_box.append(step.fn(variables, attempt_cancel))
             except Exception as exc:
                 error_box.append(exc)
 
         t = threading.Thread(target=_worker, name=f"wf-step-{step.step_id}", daemon=True)
         t.start()
-        t.join(timeout=max(0.05, float(step.timeout_sec)))
+        deadline = time.monotonic() + max(0.05, float(step.timeout_sec))
+        while t.is_alive():
+            if cancel_event.is_set():
+                attempt_cancel.set()
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=min(0.02, remaining))
+
         if t.is_alive():
+            attempt_cancel.set()
+            # Brief cooperative grace window for the worker to exit cleanly.
+            t.join(timeout=0.05)
+            still_running = t.is_alive()
+            if cancel_event.is_set():
+                return StepOutcome(
+                    ok=False,
+                    summary="",
+                    error="Cancelled while step was running.",
+                    recoverable=False,
+                    worker_still_running=still_running,
+                )
+            if still_running:
+                return StepOutcome(
+                    ok=False,
+                    summary="",
+                    error=(
+                        f"Step timed out after {step.timeout_sec:.1f}s and worker did not stop; "
+                        "automatic retry aborted to prevent overlapping side effects."
+                    ),
+                    recoverable=False,
+                    worker_still_running=True,
+                )
             return StepOutcome(
                 ok=False,
                 summary="",
-                error=f"Step timed out after {step.timeout_sec:.1f}s",
+                error=f"Step timed out after {step.timeout_sec:.1f}s (stopped cleanly).",
                 recoverable=True,
+                worker_still_running=False,
             )
+
         if error_box:
             return StepOutcome(
                 ok=False,
@@ -312,7 +352,13 @@ class DynamicWorkflowRunner:
                     outcome = StepOutcome(ok=False, summary="", error="Cancelled during step.")
                     break
                 outcome = self._run_with_timeout(step, variables, cancel)
-                if outcome.ok or outcome.needs_clarification or not outcome.recoverable or retries >= step.max_retries:
+                if (
+                    outcome.ok
+                    or outcome.needs_clarification
+                    or outcome.worker_still_running
+                    or not outcome.recoverable
+                    or retries >= step.max_retries
+                ):
                     break
                 retries += 1
                 if step.retry_delay_sec > 0:
