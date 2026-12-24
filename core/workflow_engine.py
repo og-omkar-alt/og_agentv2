@@ -1,0 +1,427 @@
+"""Reusable Multi-Application Workflow Engine with typed state, retries, idempotency, and observability."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import hashlib
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+from core.policy_engine import redact_audit_summary
+
+
+class StepStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
+    CANCELLED = "CANCELLED"
+    NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+
+
+@dataclass
+class WorkflowVariables:
+    """Typed, validated data passed between workflow steps."""
+
+    video_url: str = ""
+    video_title: str = ""
+    contact_name: str = ""
+    file_path: str = ""
+    source_response: str = ""
+    target_conversation: str = ""
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _ALLOWED_FIELDS = frozenset(
+        {
+            "video_url",
+            "video_title",
+            "contact_name",
+            "file_path",
+            "source_response",
+            "target_conversation",
+        }
+    )
+
+    def set(self, key: str, value: Any) -> None:
+        if key in self._ALLOWED_FIELDS:
+            if not isinstance(value, str):
+                raise TypeError(f"Workflow variable '{key}' must be str, got {type(value).__name__}.")
+            setattr(self, key, value)
+        else:
+            self.extras[key] = value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._ALLOWED_FIELDS:
+            val = getattr(self, key)
+            return val if val else default
+        return self.extras.get(key, default)
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    ok: bool
+    summary: str
+    verified: bool = False
+    error: str = ""
+    needs_clarification: bool = False
+    clarification_prompt: str = ""
+    recoverable: bool = False
+    outputs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StepDef:
+    step_id: str
+    name: str
+    tool: str
+    fn: Callable[[WorkflowVariables, threading.Event], StepOutcome]
+    depends_on: tuple[str, ...] = ()
+    timeout_sec: float = 30.0
+    max_retries: int = 0
+    retry_delay_sec: float = 0.05
+    requires_authorization: bool = False
+
+
+@dataclass(frozen=True)
+class StepExecution:
+    index: int
+    total: int
+    step_id: str
+    name: str
+    tool: str
+    status: StepStatus
+    summary: str
+    error: str = ""
+    retries: int = 0
+    duration_ms: int = 0
+    verified: bool = False
+
+    def format_line(self) -> str:
+        base = f"[{self.index}/{self.total}] {self.name} — {self.status.value}"
+        if self.retries > 0:
+            base += f" (retries={self.retries})"
+        if self.status == StepStatus.FAILED and self.error:
+            base += f": {self.error}"
+        return base
+
+
+@dataclass(frozen=True)
+class TaskReport:
+    task_id: str
+    instruction: str
+    status: StepStatus
+    steps: tuple[StepExecution, ...]
+    variables: WorkflowVariables
+    verification_summary: str
+    clarification_prompt: str = ""
+    failure_reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == StepStatus.SUCCESS
+
+    def format_progress(self) -> str:
+        lines = [s.format_line() for s in self.steps]
+        if self.clarification_prompt:
+            lines.append(f"Clarification needed: {self.clarification_prompt}")
+        elif self.failure_reason:
+            lines.append(f"Failure: {self.failure_reason}")
+        return "\n".join(lines)
+
+
+class DuplicateSendGuard:
+    """Thread-safe idempotency guard preventing duplicate external sends on retry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sent_keys: set[str] = set()
+
+    @staticmethod
+    def make_key(channel: str, recipient: str, content: str, task_id: str = "") -> str:
+        digest = hashlib.sha256(content.strip().encode("utf-8")).hexdigest()[:16]
+        return f"{channel.strip().lower()}|{recipient.strip().lower()}|{task_id}|{digest}"
+
+    def already_sent(self, key: str) -> bool:
+        with self._lock:
+            return key in self._sent_keys
+
+    def mark_sent(self, key: str) -> bool:
+        """Atomically record key; returns False if it was already sent."""
+        with self._lock:
+            if key in self._sent_keys:
+                return False
+            self._sent_keys.add(key)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sent_keys.clear()
+
+
+class DynamicWorkflowRunner:
+    """Executes ordered multi-app workflow steps with dependencies, retries, timeouts, and verification."""
+
+    def __init__(
+        self,
+        on_step_update: Callable[[StepExecution], None] | None = None,
+        duplicate_guard: DuplicateSendGuard | None = None,
+    ) -> None:
+        self._on_step_update = on_step_update
+        self.duplicate_guard = duplicate_guard or DuplicateSendGuard()
+
+    def _emit(self, exc: StepExecution) -> None:
+        if self._on_step_update is not None:
+            try:
+                self._on_step_update(exc)
+            except Exception:
+                pass
+
+    def _run_with_timeout(
+        self,
+        step: StepDef,
+        variables: WorkflowVariables,
+        cancel_event: threading.Event,
+    ) -> StepOutcome:
+        result_box: list[StepOutcome] = []
+        error_box: list[Exception] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(step.fn(variables, cancel_event))
+            except Exception as exc:
+                error_box.append(exc)
+
+        t = threading.Thread(target=_worker, name=f"wf-step-{step.step_id}", daemon=True)
+        t.start()
+        t.join(timeout=max(0.05, float(step.timeout_sec)))
+        if t.is_alive():
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error=f"Step timed out after {step.timeout_sec:.1f}s",
+                recoverable=True,
+            )
+        if error_box:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error=redact_audit_summary(str(error_box[0])),
+                recoverable=True,
+            )
+        if not result_box:
+            return StepOutcome(ok=False, summary="", error="Step returned no result.")
+        return result_box[0]
+
+    def run(
+        self,
+        instruction: str,
+        steps: list[StepDef],
+        *,
+        task_id: str | None = None,
+        initial_vars: WorkflowVariables | None = None,
+        cancel_event: threading.Event | None = None,
+        authorized_external_side_effects: bool = False,
+    ) -> TaskReport:
+        tid = task_id or f"task-{uuid.uuid4().hex[:8]}"
+        variables = initial_vars or WorkflowVariables()
+        cancel = cancel_event or threading.Event()
+        total = len(steps)
+        executions: list[StepExecution] = []
+        completed_ids: set[str] = set()
+
+        for idx, step in enumerate(steps, 1):
+            if cancel.is_set():
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.CANCELLED,
+                    summary="Cancelled before execution",
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.CANCELLED,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary="Workflow cancelled by user.",
+                    failure_reason="Cancelled",
+                )
+
+            missing_deps = [d for d in step.depends_on if d not in completed_ids]
+            if missing_deps:
+                err = f"Missing prerequisite step(s): {', '.join(missing_deps)}"
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.FAILED,
+                    summary="",
+                    error=err,
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.FAILED,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary="Halted due to unmet dependencies.",
+                    failure_reason=err,
+                )
+
+            if step.requires_authorization and not authorized_external_side_effects:
+                err = "Explicit user authorization required before external side effect."
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.NEEDS_CLARIFICATION,
+                    summary="",
+                    error=err,
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.NEEDS_CLARIFICATION,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary="Paused awaiting explicit authorization.",
+                    clarification_prompt=f"Please explicitly authorize step '{step.name}'.",
+                )
+
+            t0 = time.perf_counter()
+            retries = 0
+            outcome: StepOutcome | None = None
+            while True:
+                if cancel.is_set():
+                    outcome = StepOutcome(ok=False, summary="", error="Cancelled during step.")
+                    break
+                outcome = self._run_with_timeout(step, variables, cancel)
+                if outcome.ok or outcome.needs_clarification or not outcome.recoverable or retries >= step.max_retries:
+                    break
+                retries += 1
+                if step.retry_delay_sec > 0:
+                    cancel.wait(timeout=step.retry_delay_sec)
+
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+
+            if cancel.is_set():
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.CANCELLED,
+                    summary="Cancelled",
+                    retries=retries,
+                    duration_ms=duration_ms,
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.CANCELLED,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary="Workflow cancelled by user.",
+                    failure_reason="Cancelled",
+                )
+
+            if outcome.needs_clarification:
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.NEEDS_CLARIFICATION,
+                    summary=redact_audit_summary(outcome.summary),
+                    retries=retries,
+                    duration_ms=duration_ms,
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.NEEDS_CLARIFICATION,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary="Paused awaiting user clarification.",
+                    clarification_prompt=outcome.clarification_prompt or outcome.summary,
+                )
+
+            if not outcome.ok:
+                exec_rec = StepExecution(
+                    index=idx,
+                    total=total,
+                    step_id=step.step_id,
+                    name=step.name,
+                    tool=step.tool,
+                    status=StepStatus.FAILED,
+                    summary=redact_audit_summary(outcome.summary),
+                    error=redact_audit_summary(outcome.error or "Step failed"),
+                    retries=retries,
+                    duration_ms=duration_ms,
+                    verified=outcome.verified,
+                )
+                executions.append(exec_rec)
+                self._emit(exec_rec)
+                return TaskReport(
+                    task_id=tid,
+                    instruction=instruction,
+                    status=StepStatus.FAILED,
+                    steps=tuple(executions),
+                    variables=variables,
+                    verification_summary=f"Failed at step {idx}/{total}: {step.name}",
+                    failure_reason=exec_rec.error,
+                )
+
+            for k, v in outcome.outputs.items():
+                variables.set(k, v)
+            completed_ids.add(step.step_id)
+            exec_rec = StepExecution(
+                index=idx,
+                total=total,
+                step_id=step.step_id,
+                name=step.name,
+                tool=step.tool,
+                status=StepStatus.SUCCESS,
+                summary=redact_audit_summary(outcome.summary),
+                retries=retries,
+                duration_ms=duration_ms,
+                verified=outcome.verified,
+            )
+            executions.append(exec_rec)
+            self._emit(exec_rec)
+
+        all_verified = all(e.verified for e in executions)
+        return TaskReport(
+            task_id=tid,
+            instruction=instruction,
+            status=StepStatus.SUCCESS,
+            steps=tuple(executions),
+            variables=variables,
+            verification_summary=(
+                "All steps completed and verified."
+                if all_verified
+                else "All steps completed (some steps did not report independent verification)."
+            ),
+        )
