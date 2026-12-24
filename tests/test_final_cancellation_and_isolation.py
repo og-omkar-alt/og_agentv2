@@ -155,8 +155,9 @@ def test_e2e_loopback_whatsapp_draft_cancellation_retains_in_flight(tmp_path: Pa
         assert rep.status in (StepStatus.FAILED, StepStatus.CANCELLED)
         assert "whatsapp.fill_draft" in received_cmds
         assert not any("send" in c for c in received_cmds)
-        if rep.status == StepStatus.FAILED:
-            assert "inspect whatsapp web" in rep.failure_reason.lower()
+        # MUST preserve uncertain warning even when status == CANCELLED!
+        assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.failure_reason
+        assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.steps[-1].error
 
         # Reservation MUST remain IN_FLIGHT (uncertain outcome)
         key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
@@ -179,3 +180,131 @@ def test_e2e_loopback_whatsapp_draft_cancellation_retains_in_flight(tmp_path: Pa
         peer_stop.set()
         peer.join(timeout=1.0)
         daemon.shutdown()
+
+
+def test_cancellation_before_dispatch_never_transmits() -> None:
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    sent: list[str] = []
+
+    class _RecordingTransport:
+        is_connected = True
+
+        def send_command(self, cmd: str, params: dict, timeout_sec: float | None = None, cancel_event=None) -> dict:
+            sent.append(cmd)
+            return {"ok": True}
+
+    daemon.browser_bridge._transport = _RecordingTransport()
+    cancel = threading.Event()
+    cancel.set()
+    rep = daemon.run_youtube_to_whatsapp_draft(
+        topic="linked list",
+        contact_name="Nimish",
+        cancel_event=cancel,
+    )
+    assert rep.status == StepStatus.CANCELLED
+    assert sent == []
+    daemon.shutdown()
+
+
+def test_cancellation_during_whatsapp_lookup_returns_promptly(tmp_path: Path) -> None:
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    daemon.browser_bridge._owned_server._token_path = tmp_path / "bridge_token.json"
+    port = daemon.browser_bridge.start()
+    cancel = threading.Event()
+    peer_stop = threading.Event()
+
+    def _peer() -> None:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        sock.settimeout(0.2)
+        try:
+            _send_frame(sock, {"type": "auth", "token": daemon.browser_bridge._owned_server.token})
+            _recv_frame(sock)
+            while not peer_stop.is_set():
+                try:
+                    msg = _recv_frame(sock)
+                except socket.timeout:
+                    continue
+                if msg is None:
+                    break
+                if msg.get("cmd") == "whatsapp.search_chats":
+                    cancel.set()
+        finally:
+            sock.close()
+
+    t = threading.Thread(target=_peer, daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not daemon.browser_bridge.is_connected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        t0 = time.monotonic()
+        res = daemon.browser_bridge.search_whatsapp_chats("Nimish", cancel_event=cancel)
+        assert not res.ok
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        peer_stop.set()
+        t.join(timeout=1.0)
+        daemon.shutdown()
+
+
+def test_type_error_inside_fill_draft_never_retries_command() -> None:
+    from core.workflow_pipelines import run_youtube_to_whatsapp
+    from skills.browser_bridge import WebWhatsAppChat
+    from skills.youtube_search import YouTubeSearchSkill
+
+    class _YT(YouTubeSearchSkill):
+        def search(self, query: str, limit: int = 5):
+            return [YouTubeVideo("aaaaaaaaaaa", "Demo", "Ch", "1:00", "https://www.youtube.com/watch?v=aaaaaaaaaaa")]
+
+    calls = {"count": 0}
+
+    def _boom_type_error(chat, msg, alias, cancel_event=None):
+        calls["count"] += 1
+        raise TypeError("internal bug inside draft handler")
+
+    rep = run_youtube_to_whatsapp(
+        youtube=_YT(),
+        topic="demo",
+        contact_name="Nimish",
+        search_chats_fn=lambda _a, cancel_event=None: (True, [WebWhatsAppChat("1", "Nimish Rao", "hi")], ""),
+        fill_draft_fn=_boom_type_error,
+        authorized=True,
+    )
+    assert not rep.ok
+    assert calls["count"] == 1
+    assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.failure_reason
+
+
+def test_nested_mutable_extras_isolation_after_timeout() -> None:
+    runner = DynamicWorkflowRunner()
+    allow_mutate = threading.Event()
+    done = threading.Event()
+
+    def _mutator(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        v.extras["nested"]["items"].append("mutated_early")
+        allow_mutate.wait(timeout=1.5)
+        v.extras["nested"]["items"].append("mutated_late")
+        v.extras["nested"]["flag"] = True
+        done.set()
+        return StepOutcome(ok=True, summary="late", verified=True)
+
+    initial = WorkflowVariables(extras={"nested": {"items": ["orig"], "flag": False}})
+    rep = runner.run(
+        "Nested isolation test",
+        [StepDef("s1", "Nested mutator", "browser", _mutator, timeout_sec=0.05)],
+        initial_vars=initial,
+    )
+    assert rep.status == StepStatus.FAILED
+    allow_mutate.set()
+    assert done.wait(timeout=1.5)
+    assert rep.variables.extras == {"nested": {"items": ["orig"], "flag": False}}
