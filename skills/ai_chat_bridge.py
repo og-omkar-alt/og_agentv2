@@ -1,0 +1,207 @@
+"""Reusable ChatGPT / Gemini browser-adapter workflow builder.
+
+Uses an injected `AIChatBackend` protocol so automated tests run with mocked
+browser sessions and real Chromium extension handlers plug in cleanly later.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import threading
+from typing import Protocol
+
+from core.workflow_engine import (
+    DynamicWorkflowRunner,
+    StepDef,
+    StepOutcome,
+    TaskReport,
+    WorkflowVariables,
+)
+
+
+@dataclass(frozen=True)
+class ConversationRef:
+    conversation_id: str
+    title: str
+    app: str
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    completed: bool
+    response_text: str
+    error: str = ""
+
+
+class AIChatBackend(Protocol):
+    def open_app(self, app_name: str) -> bool: ...
+    def start_new_chat(self, app_name: str) -> bool: ...
+    def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]: ...
+    def open_conversation(self, app_name: str, ref: ConversationRef) -> bool: ...
+    def get_active_conversation_title(self, app_name: str) -> str: ...
+    def submit_prompt(self, app_name: str, text: str) -> bool: ...
+    def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult: ...
+    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool: ...
+
+
+def build_chatgpt_to_gemini_steps(
+    backend: AIChatBackend,
+    *,
+    prompt: str,
+    target_conversation_title: str,
+    send_to_gemini: bool = True,
+    runner: DynamicWorkflowRunner | None = None,
+    generation_timeout_sec: float = 120.0,
+) -> list[StepDef]:
+    """Build ordered, verified steps for transferring a ChatGPT response to an existing Gemini chat."""
+    guard = runner.duplicate_guard if runner is not None else None
+
+    def _open_chatgpt(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        ok = backend.open_app("chatgpt")
+        return StepOutcome(ok=ok, summary="ChatGPT opened" if ok else "", verified=ok,
+                           error="" if ok else "Failed to open ChatGPT.", recoverable=True)
+
+    def _new_chat(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        ok = backend.start_new_chat("chatgpt")
+        return StepOutcome(ok=ok, summary="Started new ChatGPT chat" if ok else "", verified=ok,
+                           error="" if ok else "Could not start new ChatGPT chat.", recoverable=True)
+
+    def _submit_chatgpt(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        if not prompt.strip():
+            return StepOutcome(ok=False, summary="", error="Prompt cannot be empty.")
+        ok = backend.submit_prompt("chatgpt", prompt)
+        return StepOutcome(ok=ok, summary="Prompt submitted to ChatGPT" if ok else "", verified=ok,
+                           error="" if ok else "Failed to submit prompt to ChatGPT.", recoverable=True)
+
+    def _wait_chatgpt(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        res = backend.wait_for_completion("chatgpt", timeout_sec=generation_timeout_sec)
+        if not res.completed:
+            return StepOutcome(ok=False, summary="", error=res.error or "ChatGPT generation did not complete.",
+                               recoverable=True)
+        if not res.response_text.strip():
+            return StepOutcome(ok=False, summary="", error="Extracted ChatGPT response was empty.")
+        return StepOutcome(
+            ok=True,
+            summary=f"Extracted response ({len(res.response_text)} chars)",
+            verified=True,
+            outputs={"source_response": res.response_text},
+        )
+
+    def _open_gemini(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        ok = backend.open_app("gemini")
+        return StepOutcome(ok=ok, summary="Gemini opened" if ok else "", verified=ok,
+                           error="" if ok else "Failed to open Gemini.", recoverable=True)
+
+    def _select_gemini_conv(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        needle = target_conversation_title.strip().lower()
+        if not needle:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                needs_clarification=True,
+                clarification_prompt="Please specify which existing Gemini conversation to use.",
+            )
+        convs = backend.list_conversations("gemini", target_conversation_title)
+        exact = [c for c in convs if c.title.strip().lower() == needle]
+        matches = exact if exact else [c for c in convs if needle in c.title.strip().lower()]
+        if not matches:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                needs_clarification=True,
+                clarification_prompt=(
+                    f"Existing Gemini conversation '{target_conversation_title}' was not found. "
+                    "Will NOT create a new conversation automatically. Please clarify."
+                ),
+            )
+        if len(matches) > 1:
+            options = ", ".join(c.title for c in matches[:5])
+            return StepOutcome(
+                ok=False,
+                summary="",
+                needs_clarification=True,
+                clarification_prompt=(
+                    f"Multiple Gemini conversations matched '{target_conversation_title}': {options}. "
+                    "Please specify the exact title."
+                ),
+            )
+        chosen = matches[0]
+        if not backend.open_conversation("gemini", chosen):
+            return StepOutcome(ok=False, summary="", error=f"Failed to open Gemini chat '{chosen.title}'.",
+                               recoverable=True)
+        active = backend.get_active_conversation_title("gemini")
+        if active.strip().lower() != chosen.title.strip().lower():
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error=f"Active Gemini conversation '{active}' did not match expected '{chosen.title}'.",
+            )
+        return StepOutcome(
+            ok=True,
+            summary=f"Verified Gemini conversation: {chosen.title}",
+            verified=True,
+            outputs={"target_conversation": chosen.title},
+        )
+
+    def _send_and_verify_gemini(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+        resp_text = v.source_response
+        target = v.target_conversation
+        if not resp_text:
+            return StepOutcome(ok=False, summary="", error="Missing extracted source_response.")
+        if not send_to_gemini:
+            return StepOutcome(ok=True, summary="Prepared response without sending.", verified=True)
+        if guard is not None:
+            key = guard.make_key("gemini", target, resp_text)
+            if guard.already_sent(key):
+                return StepOutcome(
+                    ok=True,
+                    summary="Skipped duplicate send (already sent and verified).",
+                    verified=True,
+                )
+        if not backend.submit_prompt("gemini", resp_text):
+            return StepOutcome(ok=False, summary="", error="Failed to send response to Gemini.", recoverable=True)
+        excerpt = resp_text.strip()[:80]
+        verified = backend.verify_message_present("gemini", excerpt)
+        if not verified:
+            return StepOutcome(ok=False, summary="", error="Sent text could not be verified in Gemini conversation.")
+        if guard is not None:
+            guard.mark_sent(guard.make_key("gemini", target, resp_text))
+        return StepOutcome(ok=True, summary=f"Sent and verified in '{target}'", verified=True)
+
+    return [
+        StepDef("open_chatgpt", "Open ChatGPT", "ai_chat_bridge", _open_chatgpt, max_retries=1),
+        StepDef("new_chat", "Start new ChatGPT chat", "ai_chat_bridge", _new_chat, depends_on=("open_chatgpt",), max_retries=1),
+        StepDef("submit_chatgpt", "Submit prompt to ChatGPT", "ai_chat_bridge", _submit_chatgpt, depends_on=("new_chat",)),
+        StepDef("wait_chatgpt", "Wait and extract ChatGPT response", "ai_chat_bridge", _wait_chatgpt,
+                depends_on=("submit_chatgpt",), timeout_sec=generation_timeout_sec + 5.0),
+        StepDef("open_gemini", "Open Gemini", "ai_chat_bridge", _open_gemini, depends_on=("wait_chatgpt",), max_retries=1),
+        StepDef("select_gemini", "Locate existing Gemini conversation", "ai_chat_bridge", _select_gemini_conv,
+                depends_on=("open_gemini",)),
+        StepDef("send_gemini", "Paste, send and verify in Gemini", "ai_chat_bridge", _send_and_verify_gemini,
+                depends_on=("select_gemini",), requires_authorization=send_to_gemini),
+    ]
+
+
+def run_chatgpt_to_gemini(
+    backend: AIChatBackend,
+    prompt: str,
+    target_conversation_title: str,
+    *,
+    send_to_gemini: bool = True,
+    authorized: bool = False,
+    runner: DynamicWorkflowRunner | None = None,
+    cancel_event: threading.Event | None = None,
+) -> TaskReport:
+    wf_runner = runner or DynamicWorkflowRunner()
+    steps = build_chatgpt_to_gemini_steps(
+        backend,
+        prompt=prompt,
+        target_conversation_title=target_conversation_title,
+        send_to_gemini=send_to_gemini,
+        runner=wf_runner,
+    )
+    return wf_runner.run(
+        instruction=f"ChatGPT -> Gemini ('{target_conversation_title}')",
+        steps=steps,
+        cancel_event=cancel_event,
+        authorized_external_side_effects=authorized,
+    )
