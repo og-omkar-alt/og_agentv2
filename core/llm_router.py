@@ -39,6 +39,7 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_LLM_INTENTS = frozenset(
     {
         "local_finder.search",
+        "local_finder.search_folders",
         "local_finder.index",
         "keep_awake.stay_awake",
         "keep_awake.input_activity",
@@ -784,15 +785,32 @@ class LocalLLMRouter:
                         "workflow.youtube_to_whatsapp",
                         {"topic": topic, "contact_name": contact},
                     )
-        # Clear local file search pattern (does not hijack general chat/mail/whatsapp)
+        # Clear local folder discovery pattern ("find my C++ project folder", "locate my DSA directory")
         has_find_verb = bool(re.search(r"\b(?:find|locate|search|open|show)\b", low))
+        has_other_app = bool(re.search(r"\b(?:youtube|yt|whatsapp|gmail|mail|email|chatgpt|gemini|instagram)\b", low))
+        if has_find_verb and re.search(r"\b(?:folder|directory|dir)\b", low) and not has_other_app:
+            parsed = parse_deterministic_file_query(raw)
+            folder_stop = {
+                "folder", "folders", "directory", "dir", "containing", "project",
+                "projects", "program", "programs", "where", "are", "is", "path", "show",
+            }
+            q_toks = [t for t in str(parsed.params.get("query") or "").split() if t.lower() not in folder_stop]
+            return RoutedIntent(
+                "local_finder.search_folders",
+                {
+                    "query": " ".join(q_toks).strip(),
+                    "ext": parsed.params.get("ext"),
+                    "sources": parsed.params.get("sources"),
+                    "limit": 8,
+                },
+            )
+        # Clear local file search pattern (does not hijack general chat/mail/whatsapp)
         has_file_cue = bool(
             re.search(
                 r"\b(?:excel|xlsx|xls|csv|pdf|docx|pptx|ppt|presentation|slides|resume|timetable|downloaded|folder|project|cpp|c\+\+|dsa)\b",
                 low,
             )
         )
-        has_other_app = bool(re.search(r"\b(?:youtube|yt|whatsapp|gmail|mail|email|chatgpt|gemini|instagram)\b", low))
         if has_find_verb and has_file_cue and not has_other_app:
             return parse_deterministic_file_query(raw)
         return None
@@ -1013,6 +1031,8 @@ class LocalLLMRouter:
                 used_llm=used_llm,
                 authorized=True,
                 runner=self._workflow_runner,
+                browser_timeout_sec=self._browser_bridge._settings.request_timeout_sec,
+                confirm_timeout_sec=self._policy._confirm_timeout_sec,
             )
             return RouterExecutionResult(
                 ok=report.ok,
@@ -1023,6 +1043,50 @@ class LocalLLMRouter:
                 latency_ms=_ms(),
                 vram_free_mb=vram_free_mb,
                 parsed_params=dict(p),
+            )
+
+        if intent == "local_finder.search_folders":
+            req = ActionRequest(
+                skill="local_finder",
+                action="search",
+                tier=tier,
+                effect=EffectType.READ_ONLY_LOCAL,
+                origin=origin,
+                consumed_untrusted_data=consumed_untrusted_data,
+                target_summary=f"Folder search q='{p.get('query','')}' ext={p.get('ext')}",
+            )
+            pol = self._policy.evaluate(req)
+            if not pol.allowed:
+                return RouterExecutionResult(
+                    ok=False, used_llm=used_llm, intent=intent, decision=pol.decision.value,
+                    message=f"[{pol.decision.value}] {pol.reason}", latency_ms=_ms(),
+                    vram_free_mb=vram_free_mb, parsed_params=dict(p),
+                )
+            if int(self._local_finder.status().get("indexed_total", 0)) == 0:
+                auto_sources = list(p.get("sources") or ["downloads", "local_files", "projects"])
+                self._local_finder.index_sources(auto_sources)
+            folders = self._local_finder.search_folders(
+                query=str(p.get("query") or ""),
+                enabled_sources=p.get("sources"),
+                ext=p.get("ext"),
+                limit=int(p.get("limit") or 8),
+            )
+            if not folders:
+                return RouterExecutionResult(
+                    ok=True, used_llm=used_llm, intent=intent, decision=pol.decision.value,
+                    message=f"No folders matched '{p.get('query','')}' (ext={p.get('ext')}).",
+                    latency_ms=_ms(), vram_free_mb=vram_free_mb, parsed_params={**dict(p), "folders": []},
+                )
+            lines = [f"Found {len(folders)} folder(s):"]
+            folder_dicts = []
+            for idx_n, f in enumerate(folders, 1):
+                samples = ", ".join(f.sample_files[:3])
+                lines.append(f"{idx_n}. {f.name} ({f.match_count} matches: {samples})\n   {f.path}")
+                folder_dicts.append({"name": f.name, "path": f.path, "match_count": f.match_count, "sample_files": list(f.sample_files)})
+            return RouterExecutionResult(
+                ok=True, used_llm=used_llm, intent=intent, decision=pol.decision.value,
+                message="\n".join(lines), latency_ms=_ms(), vram_free_mb=vram_free_mb,
+                parsed_params={**dict(p), "folders": folder_dicts},
             )
 
         if intent == "local_finder.search":
