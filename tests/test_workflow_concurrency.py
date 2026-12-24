@@ -199,7 +199,7 @@ def test_8_natural_language_routing_variations_and_strict_binding() -> None:
     assert r2 is not None and r2.intent == "local_finder.search"
 
     r3 = LocalLLMRouter._try_deterministic_production_route("Find my C++ project folder")
-    assert r3 is not None and r3.intent == "local_finder.search"
+    assert r3 is not None and r3.intent == "local_finder.search_folders"
 
     r4 = LocalLLMRouter._try_deterministic_production_route(
         "Find an Excel timetable downloaded yesterday"
