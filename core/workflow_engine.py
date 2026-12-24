@@ -1,6 +1,7 @@
 """Reusable Multi-Application Workflow Engine with typed state, retries, idempotency, and observability."""
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -67,7 +68,7 @@ class WorkflowVariables:
             file_path=self.file_path,
             source_response=self.source_response,
             target_conversation=self.target_conversation,
-            extras=dict(self.extras),
+            extras=copy.deepcopy(self.extras),
         )
 
     def apply_from(self, other: "WorkflowVariables") -> None:
@@ -77,7 +78,7 @@ class WorkflowVariables:
         self.file_path = other.file_path
         self.source_response = other.source_response
         self.target_conversation = other.target_conversation
-        self.extras = dict(other.extras)
+        self.extras = copy.deepcopy(other.extras)
 
 
 @dataclass(frozen=True)
@@ -303,9 +304,12 @@ class DynamicWorkflowRunner:
 
         if t.is_alive():
             attempt_cancel.set()
-            # Brief cooperative grace window for the worker to exit cleanly.
-            t.join(timeout=0.05)
+            # Cooperative grace window exceeding the bridge's 50ms poll interval
+            # so a cancelled worker can emit its exact uncertain outcome message.
+            t.join(timeout=0.15)
             still_running = t.is_alive()
+            if cancel_event.is_set() and not still_running and result_box:
+                return result_box[0]
             if still_running:
                 with self._active_lock:
                     self._outstanding_workers.append((task_id or "unknown", t))
@@ -313,8 +317,13 @@ class DynamicWorkflowRunner:
                 return StepOutcome(
                     ok=False,
                     summary="",
-                    error="Cancelled while step was running."
-                    + (" Previous worker is still finishing." if still_running else ""),
+                    error=(
+                        "Outcome uncertain. Please inspect WhatsApp Web. "
+                        "(Cancelled while step was running.)"
+                        if step.tool == "browser_bridge"
+                        else "Cancelled while step was running."
+                        + (" Previous worker is still finishing." if still_running else "")
+                    ),
                     recoverable=False,
                     worker_still_running=still_running,
                 )
@@ -493,6 +502,7 @@ class DynamicWorkflowRunner:
                 duration_ms = int((time.perf_counter() - t0) * 1000)
 
                 if cancel.is_set():
+                    cancel_detail = redact_audit_summary(outcome.error or outcome.summary or "Cancelled")
                     exec_rec = StepExecution(
                         index=idx,
                         total=total,
@@ -500,7 +510,8 @@ class DynamicWorkflowRunner:
                         name=step.name,
                         tool=step.tool,
                         status=StepStatus.CANCELLED,
-                        summary="Cancelled",
+                        summary=redact_audit_summary(outcome.summary or "Cancelled"),
+                        error=cancel_detail,
                         retries=retries,
                         duration_ms=duration_ms,
                     )
@@ -511,9 +522,9 @@ class DynamicWorkflowRunner:
                         instruction=instruction,
                         status=StepStatus.CANCELLED,
                         steps=tuple(executions),
-                        variables=variables,
+                        variables=variables.copy(),
                         verification_summary="Workflow cancelled by user.",
-                        failure_reason="Cancelled",
+                        failure_reason=cancel_detail,
                     )
 
                 if outcome.needs_clarification:
