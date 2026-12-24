@@ -38,6 +38,7 @@ from skills.mail_reader import ReadOnlyMailSkill
 from skills.permission_supervisor import PermissionSupervisorSkill, UIAPromptBackend
 from skills.whatsapp_bridge import WhatsAppBridgeSkill
 from skills.browser_bridge import BrowserBridgeSkill, BrowserTransport
+from skills.desktop_apps import DesktopAppsSkill
 from skills.youtube_search import YouTubeSearchSkill
 
 
@@ -117,6 +118,7 @@ class AgentDaemon:
             settings=self.settings.workflows,
         )
         self.youtube = YouTubeSearchSkill(settings=self.settings.connected_skills)
+        self.desktop_apps = DesktopAppsSkill()
         self.mail_reader = ReadOnlyMailSkill(settings=self.settings.connected_skills)
         self.whatsapp = WhatsAppBridgeSkill(settings=self.settings.connected_skills)
         self.browser_bridge = BrowserBridgeSkill(
@@ -290,7 +292,14 @@ class AgentDaemon:
                 "  active on [mins]      - Enable opt-in Input-Activity mode (hook-isolated)\n"
                 "  active off            - Disable Input-Activity mode\n"
                 "  index [sources...]    - Index local files (default: downloads)\n"
-                "  find <q> [--ext .xlsx] [--date yesterday] - Search offline FTS5 index\n"
+                "  find <q> [--ext .xlsx] [--date yesterday] [--created] - Search offline FTS5 index\n"
+                "  find-folder <q>       - Find folders containing matching files/code\n"
+                "  open-file <path>      - Open an indexed local file with its default app\n"
+                "  open-folder <path>    - Open a folder in File Explorer\n"
+                "  open-app <name>       - Launch a configured desktop app (vscode, chrome, brave, ...)\n"
+                "  open-code <folder>    - Open VS Code with a project folder\n"
+                "  windows               - List visible desktop windows\n"
+                "  focus <title>         - Focus a window by title substring\n"
                 "  ask <prompt>          - Route natural language via local 4B Ollama\n"
                 "  summarize <query>     - Offline 4B summary of non-sensitive file hits\n"
                 "  yt <query>            - Search YouTube (READ_ONLY_WEB, 0% GPU)\n"
@@ -367,7 +376,7 @@ class AgentDaemon:
                 return self.keep_awake.disable_input_activity().message
 
         if cmd == "index":
-            sources = [a.lower() for a in args if a.lower() in {"downloads", "local_files", "whatsapp"}]
+            sources = [a.lower() for a in args if a.lower() in {"downloads", "local_files", "whatsapp", "projects"}]
             if not sources:
                 sources = ["downloads"]
             req = ActionRequest(
@@ -393,6 +402,7 @@ class AgentDaemon:
             q_parts: list[str] = []
             ext_arg: str | None = None
             date_arg: str | None = None
+            date_field = "mtime"
             src_args: list[str] = []
             i = 0
             while i < len(args):
@@ -403,6 +413,9 @@ class AgentDaemon:
                 elif tok == "--date" and i + 1 < len(args):
                     date_arg = args[i + 1]
                     i += 2
+                elif tok == "--created":
+                    date_field = "ctime"
+                    i += 1
                 elif tok == "--source" and i + 1 < len(args):
                     src_args.append(args[i + 1].lower())
                     i += 2
@@ -415,7 +428,7 @@ class AgentDaemon:
                 action="search",
                 tier=ExecutionTier.TIER_0_OS_API,
                 effect=EffectType.READ_ONLY_LOCAL,
-                target_summary=f"Offline FTS5 search: q='{query}' ext={ext_arg} date={date_arg}",
+                target_summary=f"Offline FTS5 search: q='{query}' ext={ext_arg} date={date_arg} field={date_field}",
             )
             pol = self.policy.evaluate(req)
             if not pol.allowed:
@@ -426,14 +439,58 @@ class AgentDaemon:
                 limit=8,
                 ext=ext_arg,
                 date_filter=date_arg,
+                date_field=date_field,
             )
+            fallback_used = False
+            if not hits and not date_arg:
+                hits = self.local_finder.fallback_search(
+                    query=query,
+                    enabled_sources=src_args or None,
+                    ext=ext_arg,
+                    limit=8,
+                )
+                fallback_used = bool(hits)
             if not hits:
                 return f"No matches (q='{query}', ext={ext_arg}, date={date_arg})."
             lines = []
+            if fallback_used:
+                lines.append("(Live fallback scan across approved roots:)")
             for idx_n, h in enumerate(hits, 1):
                 tag_s = f" [{','.join(h.doc_tags)}]" if h.doc_tags else ""
                 lines.append(f"{idx_n}. {h.filename} ({h.source}){tag_s}\n   {h.path}")
             return "\n".join(lines)
+
+        if cmd == "find-folder" and args:
+            query = " ".join(args).strip()
+            folders = self.local_finder.search_folders(query=query, limit=8)
+            if not folders:
+                return f"No folders matched '{query}'."
+            lines = []
+            for idx_n, f in enumerate(folders, 1):
+                samples = ", ".join(f.sample_files[:3])
+                lines.append(f"{idx_n}. {f.name} ({f.match_count} matches: {samples})\n   {f.path}")
+            return "\n".join(lines)
+
+        if cmd == "open-file" and args:
+            return self.local_finder.open_file(" ".join(args).strip()).message
+
+        if cmd == "open-folder" and args:
+            return self.local_finder.open_folder(" ".join(args).strip()).message
+
+        if cmd == "open-app" and args:
+            return self.desktop_apps.open_app(args[0], args=args[1:] or None).message
+
+        if cmd == "open-code" and args:
+            return self.desktop_apps.open_vscode_project(" ".join(args).strip()).message
+
+        if cmd == "windows":
+            wins = self.desktop_apps.list_windows()
+            if not wins:
+                return "No visible windows detected."
+            return "\n".join(f"- {w.title}" for w in wins[:25])
+
+        if cmd == "focus" and args:
+            return self.desktop_apps.focus_window(" ".join(args).strip()).message
 
         if cmd == "ask" and args:
             prompt = " ".join(args)

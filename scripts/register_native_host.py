@@ -38,6 +38,7 @@ def register_native_host(extension_id: str, host_name: str = "com.local_os_agent
         for reg_root in (
             r"Software\Google\Chrome\NativeMessagingHosts",
             r"Software\Microsoft\Edge\NativeMessagingHosts",
+            r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
         ):
             key_path = f"{reg_root}\\{host_name}"
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
