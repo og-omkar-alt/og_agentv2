@@ -108,9 +108,18 @@ flowchart TD
 4. **Desktop Application Controller**: No unified desktop tool for launching installed apps by name, opening files with default apps, opening VS Code with a project folder, listing/focusing active windows on Windows.
 5. **Structured Task Observability**: No Task ID, step-by-step status emitter (`[1/6] Step — SUCCESS`), retry counter, or structured workflow progress panel in CLI/tray.
 
+### D. Browser Integration Scope (Honest Status)
+- **WhatsApp Web & Gmail Web:** Real MV3 content scripts exist under `extensions/browser_bridge/` strictly scoped to `https://web.whatsapp.com/*` and `https://mail.google.com/*` (draft-only WhatsApp, read-only Gmail).
+- **ChatGPT, Gemini, and Instagram Reels:** Implemented as tested Python adapter/workflow layers (`AIChatBackend` in `skills/ai_chat_bridge.py`, `InstagramBackend` in `skills/instagram_reels.py`). **Real MV3 content scripts are NOT yet added** because existing security tests explicitly lock `extensions/browser_bridge/manifest.json` `host_permissions` to WhatsApp and Gmail only. Separate scoped extension permissions and live browser verification are still required.
+
 ---
 
-## 4. Prioritized Implementation Plan
+## 5. Production Integration Status (Updated)
+- `BoundaryGateway` is now wired to `LocalFinderSkill` in `core/daemon.py` so `find_local_file` searches approved user roots (`Downloads`, `Documents`, `Desktop`, `OneDrive`, `projects`) instead of only `PROJECT_ROOT`.
+- `LocalLLMRouter.route_prompt()` includes deterministic production fast-paths for clear local file queries and `YouTube -> WhatsApp` draft-only workflows.
+- `AgentDaemon` exposes `yt-wa <contact> | <topic> [--channel <ch>] [--pos <n>]` backed by `DynamicWorkflowRunner` and `BoundaryGateway`.
+- `DynamicWorkflowRunner._run_with_timeout()` uses per-attempt cooperative cancellation and refuses to retry any worker thread that is still alive after timeout.
+- `AgentController` and `ui/panel.py` now render live `workflow_progress` step updates.
 
 1. **Priority 1 (Complete):** Audit repo, record baseline tests (116 passed), identify root causes.
 2. **Priority 2 — File Discovery & Ranking (`core/file_index.py`, `skills/local_finder.py`, `core/boundary_gateway.py`):**
