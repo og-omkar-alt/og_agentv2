@@ -742,35 +742,59 @@ class LocalLLMRouter:
 
     @staticmethod
     def _try_deterministic_production_route(prompt: str) -> RoutedIntent | None:
-        """Fast-path unambiguous local file queries and YouTube->WhatsApp draft requests."""
-        low = prompt.strip().lower()
-        # YouTube -> WhatsApp draft-only workflow pattern
-        if ("youtube" in low or re.search(r"\byt\b", low)) and "whatsapp" in low and re.search(r"\b(?:send|share|draft)\b", low):
-            m_yt = re.search(
-                r"(?:search|find)\s+(?:youtube|yt)\s+for\s+(.+?)\s+(?:and\s+)?(?:send|share|draft)\b",
-                prompt,
-                re.IGNORECASE,
+        """Fast-path unambiguous local file queries and YouTube->WhatsApp draft requests.
+
+        Strict parameter binding: topic and contact must be explicitly present in the
+        user prompt. Never invents recipients, topics, or URLs.
+        """
+        raw = prompt.strip()
+        low = raw.lower()
+        # YouTube -> WhatsApp draft-only workflow patterns
+        if ("youtube" in low or re.search(r"\byt\b", low)) and "whatsapp" in low and re.search(
+            r"\b(?:send|share|draft|prepare)\b", low
+        ):
+            topic = ""
+            contact = ""
+            patterns = (
+                # "Search YouTube for <topic> and send/prepare (its/the) link (for/to) <contact> on WhatsApp"
+                re.compile(
+                    r"(?:open\s+(?:youtube|yt)[,\s]+)?(?:search|find)\s+(?:youtube|yt)\s+for\s+(.+?)"
+                    r"(?:,\s*|\s+)(?:and\s+)?(?:send|share|draft|prepare)\b.*?\b(?:to|for)\s+"
+                    r"([A-Za-z0-9][A-Za-z0-9 _.-]{1,40}?)(?:\s+on\s+whatsapp\b|[.?!]*$)",
+                    re.IGNORECASE,
+                ),
+                # "Find <topic> on YouTube and send/share/prepare (it/its link) to/for <contact> on WhatsApp"
+                re.compile(
+                    r"(?:search|find)\s+(.+?)\s+on\s+(?:youtube|yt)\b"
+                    r"(?:,\s*|\s+)(?:and\s+)?(?:send|share|draft|prepare)\b.*?\b(?:to|for)\s+"
+                    r"([A-Za-z0-9][A-Za-z0-9 _.-]{1,40}?)(?:\s+on\s+whatsapp\b|[.?!]*$)",
+                    re.IGNORECASE,
+                ),
             )
-            m_to = re.search(r"\bto\s+([A-Za-z0-9 _.-]{2,40}?)(?:\s+on\s+whatsapp\b|$)", prompt, re.IGNORECASE)
-            if m_yt and m_to:
-                topic = m_yt.group(1).strip()
-                contact = m_to.group(1).strip()
-                if topic and contact:
+            for pat in patterns:
+                m = pat.search(raw)
+                if m:
+                    topic = m.group(1).strip(" ,.;:!?")
+                    contact = m.group(2).strip(" ,.;:!?")
+                    break
+            if topic and contact:
+                # Reject placeholder/filler words masquerading as contact names
+                if contact.lower() not in {"me", "it", "link", "video", "whatsapp", "them", "someone", "friend"}:
                     return RoutedIntent(
                         "workflow.youtube_to_whatsapp",
                         {"topic": topic, "contact_name": contact},
                     )
         # Clear local file search pattern (does not hijack general chat/mail/whatsapp)
-        has_find_verb = bool(re.search(r"\b(?:find|locate|search|open)\b", low))
+        has_find_verb = bool(re.search(r"\b(?:find|locate|search|open|show)\b", low))
         has_file_cue = bool(
             re.search(
-                r"\b(?:excel|xlsx|xls|csv|pdf|docx|pptx|ppt|presentation|slides|resume|timetable|downloaded|folder|cpp|c\+\+|dsa)\b",
+                r"\b(?:excel|xlsx|xls|csv|pdf|docx|pptx|ppt|presentation|slides|resume|timetable|downloaded|folder|project|cpp|c\+\+|dsa)\b",
                 low,
             )
         )
         has_other_app = bool(re.search(r"\b(?:youtube|yt|whatsapp|gmail|mail|email|chatgpt|gemini|instagram)\b", low))
         if has_find_verb and has_file_cue and not has_other_app:
-            return parse_deterministic_file_query(prompt)
+            return parse_deterministic_file_query(raw)
         return None
 
     def _route_prompt_injected(self, cleaned: str) -> tuple[RoutedIntent | None, VRAMStatus, str]:
