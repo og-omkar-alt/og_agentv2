@@ -678,7 +678,7 @@ class BrowserBridgeSkill:
                 return None, redact_audit_summary(str(err or "Command failed."))[:160]
             return r, ""
 
-        # A. Minimal active conversation identity summary (no conversation_id or title)
+        # A. Minimal active conversation identity summary (exact schema, no conversation_id or title)
         ident, err_a = _safe_send(
             "ai_chat.get_active_conversation",
             {"app": "chatgpt", "identity_summary_only": True},
@@ -687,9 +687,9 @@ class BrowserBridgeSkill:
             lines.append(f"Active ChatGPT tab: FAILED — {err_a}")
             return False, "\n".join(lines)
 
-        forbidden_ident_keys = {"conversation_id", "title", "url", "app", "messages", "text"}
-        if any(k in ident for k in forbidden_ident_keys):
-            lines.append("Active ChatGPT tab: FAILED — Unexpected conversation metadata returned in summary-only mode.")
+        expected_ident_keys = {"ok", "origin", "document_nonce", "is_blank_new_chat", "tab_id"}
+        if set(ident.keys()) != expected_ident_keys:
+            lines.append("Active ChatGPT tab: FAILED — Unexpected or missing fields in identity summary response.")
             return False, "\n".join(lines)
 
         origin = str(ident.get("origin") or "").strip()
@@ -712,13 +712,17 @@ class BrowserBridgeSkill:
             lines.append("Status: FAILED — Incomplete or invalid ChatGPT destination identity.")
             return False, "\n".join(lines)
 
-        # B. Strictly count-only conversation listing (no titles, IDs, or nonces), pinned to captured tab_id
+        # B. Strictly count-only conversation listing (exact schema, pinned to captured tab_id)
         listed, err_b = _safe_send(
             "ai_chat.list_conversations",
             {"app": "chatgpt", "query": "", "count_only": True, "tab_id": tab_id},
         )
         if listed is None:
             lines.append(f"Conversation listing: FAILED — {err_b}")
+            return False, "\n".join(lines)
+        expected_list_keys = {"ok", "origin", "tab_id", "conversation_count"}
+        if set(listed.keys()) != expected_list_keys:
+            lines.append("Conversation listing: FAILED — Unexpected or missing fields in count-only response.")
             return False, "\n".join(lines)
         if str(listed.get("origin") or "").strip() != "https://chatgpt.com":
             lines.append("Conversation listing: FAILED — Origin mismatch.")
@@ -727,20 +731,20 @@ class BrowserBridgeSkill:
         if not (isinstance(listed_tab_id, int) and not isinstance(listed_tab_id, bool) and listed_tab_id == tab_id):
             lines.append("Conversation listing: FAILED — Tab ID mismatch during listing.")
             return False, "\n".join(lines)
-        forbidden_list_keys = {"conversations", "conversation_id", "title", "url", "document_nonce", "text", "messages"}
-        if any(k in listed for k in forbidden_list_keys):
-            lines.append("Conversation listing: FAILED — Unexpected conversation metadata returned in count-only mode.")
-            return False, "\n".join(lines)
         conv_count = listed.get("conversation_count")
         if not (isinstance(conv_count, int) and not isinstance(conv_count, bool) and 0 <= conv_count <= 50):
             lines.append("Conversation listing: FAILED — Invalid conversation count.")
             return False, "\n".join(lines)
         lines.append(f"Conversation listing count: {conv_count}")
 
-        # C. Read-only DOM selector availability (no text extracted), pinned to captured tab_id
+        # C. Read-only DOM selector availability (exact schema, pinned to captured tab_id)
         dom, err_c = _safe_send("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": tab_id})
         if dom is None:
             lines.append(f"DOM inspection: FAILED — {err_c}")
+            return False, "\n".join(lines)
+        expected_dom_keys = {"ok", "origin", "document_nonce", "tab_id", "selectors", "sidebar_link_count"}
+        if set(dom.keys()) != expected_dom_keys:
+            lines.append("DOM inspection: FAILED — Unexpected or missing fields in DOM inspection response.")
             return False, "\n".join(lines)
         if str(dom.get("origin") or "").strip() != "https://chatgpt.com":
             lines.append("DOM inspection: FAILED — Origin mismatch.")
@@ -754,9 +758,13 @@ class BrowserBridgeSkill:
             lines.append("DOM inspection: FAILED — Document nonce missing or changed during inspection.")
             return False, "\n".join(lines)
         selectors = dom.get("selectors")
-        required_keys = ("prompt_textarea", "send_button", "message_author_role", "sidebar_links")
-        if not isinstance(selectors, dict) or not all(k in selectors and type(selectors[k]) is bool for k in required_keys):
-            lines.append("DOM inspection: FAILED — Invalid or incomplete selector availability flags.")
+        required_keys = {"prompt_textarea", "send_button", "message_author_role", "sidebar_links"}
+        if (
+            not isinstance(selectors, dict)
+            or set(selectors.keys()) != required_keys
+            or not all(type(selectors[k]) is bool for k in required_keys)
+        ):
+            lines.append("DOM inspection: FAILED — Invalid, missing, or unexpected selector availability flags.")
             return False, "\n".join(lines)
         sidebar_count = dom.get("sidebar_link_count")
         if not (isinstance(sidebar_count, int) and not isinstance(sidebar_count, bool) and sidebar_count >= 0):

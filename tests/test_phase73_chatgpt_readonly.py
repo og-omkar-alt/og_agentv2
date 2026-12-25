@@ -564,3 +564,55 @@ Promise.all([run('/c/secretConvId999'), run('/')]).then(([existing, blank]) => {
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3.4 — Exact Response Schema Enforcement Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "label,cmd,mutation,next_forbidden",
+    [
+        ("ident_extra", "ai_chat.get_active_conversation", {"unexpected_meta": "SECRET_META"}, "ai_chat.list_conversations"),
+        ("ident_missing", "ai_chat.get_active_conversation", {"__drop__": "document_nonce"}, "ai_chat.list_conversations"),
+        ("list_extra", "ai_chat.list_conversations", {"arbitrary_field": "SECRET_META"}, "ai_chat.inspect_dom"),
+        ("list_missing", "ai_chat.list_conversations", {"__drop__": "origin"}, "ai_chat.inspect_dom"),
+        ("dom_extra", "ai_chat.inspect_dom", {"extra_dom": "SECRET_META"}, None),
+        ("dom_missing", "ai_chat.inspect_dom", {"__drop__": "sidebar_link_count"}, None),
+        (
+            "dom_extra_selector",
+            "ai_chat.inspect_dom",
+            {
+                "selectors": {
+                    "prompt_textarea": True,
+                    "send_button": True,
+                    "message_author_role": True,
+                    "sidebar_links": True,
+                    "extra_selector": True,
+                }
+            },
+            None,
+        ),
+    ],
+)
+def test_phase734_exact_response_schemas_enforced(
+    label: str,
+    cmd: str,
+    mutation: dict[str, Any],
+    next_forbidden: str | None,
+) -> None:
+    t = _FakeReadOnlyTransport()
+    base = dict(t._responses[cmd])
+    if "__drop__" in mutation:
+        base.pop(mutation["__drop__"], None)
+    else:
+        base.update(mutation)
+    t._responses[cmd] = base
+
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is False, label
+    assert "FAILED" in report, label
+    assert "SECRET_META" not in report
+    assert "nonce-secret-should-not-print" not in report
+    if next_forbidden is not None:
+        assert not any(c == next_forbidden for c, _, _ in t.calls), label
