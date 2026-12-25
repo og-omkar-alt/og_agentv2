@@ -32,10 +32,9 @@ class _FakeReadOnlyTransport:
             },
             "ai_chat.list_conversations": {
                 "ok": True,
-                "conversations": [
-                    {"conversation_id": "conv-1", "title": "PRIVATE TITLE 1"},
-                    {"conversation_id": "conv-2", "title": "PRIVATE TITLE 2"},
-                ],
+                "origin": "https://chatgpt.com",
+                "tab_id": 42,
+                "conversation_count": 2,
             },
             "ai_chat.inspect_dom": {
                 "ok": True,
@@ -113,10 +112,10 @@ def test_readonly_check_valid_existing_conversation_and_no_leakage() -> None:
     assert "nonce-secret-should-not-print" not in report
     assert "conv-abc-123456" not in report
 
-    # Exact commands, params (pinned to captured tab_id), timeouts, and zero submit/navigation calls
+    # Exact commands, params (pinned to captured tab_id, count_only=True), timeouts, and zero submit/navigation calls
     assert t.calls == [
         ("ai_chat.get_active_conversation", {"app": "chatgpt"}, 10.0),
-        ("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "tab_id": 42}, 10.0),
+        ("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "count_only": True, "tab_id": 42}, 10.0),
         ("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": 42}, 10.0),
     ]
 
@@ -131,7 +130,12 @@ def test_readonly_check_blank_new_chat_and_empty_listing() -> None:
         "conversation_id": "",
         "is_blank_new_chat": True,
     }
-    t._responses["ai_chat.list_conversations"] = {"ok": True, "conversations": []}
+    t._responses["ai_chat.list_conversations"] = {
+        "ok": True,
+        "origin": "https://chatgpt.com",
+        "tab_id": 7,
+        "conversation_count": 0,
+    }
     t._responses["ai_chat.inspect_dom"] = {
         "ok": True,
         "origin": "https://chatgpt.com",
@@ -343,4 +347,137 @@ vm.runInContext(fs.readFileSync({json.dumps(str(bg_path))}, 'utf8'), ctx);
     assert data["incog"]["tab"] is None
     assert data["incog"]["blindSpot"] is True
     assert data["noFallback"]["tab"] is None
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3.2 — Strictly Count-Only Conversation Diagnostics Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "label,bad_list",
+    [
+        ("wrong_tab_id", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 999, "conversation_count": 2}),
+        ("wrong_origin", {"ok": True, "origin": "https://evil.example", "tab_id": 42, "conversation_count": 2}),
+        ("missing_count", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42}),
+        ("negative_count", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": -1}),
+        ("bool_count", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": True}),
+        ("float_count", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 2.5}),
+        ("str_count", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": "2"}),
+        ("over_limit", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 51}),
+        ("has_conversations", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 1, "conversations": []}),
+        ("has_conversation_id", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 1, "conversation_id": "conv-leak"}),
+        ("has_title", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 1, "title": "LEAK"}),
+        ("has_nonce", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "conversation_count": 1, "document_nonce": "nonce-leak"}),
+    ],
+)
+def test_phase732_count_only_rejects_bad_or_leaky_list_responses(label: str, bad_list: dict[str, Any]) -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.list_conversations"] = bad_list
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is False, label
+    assert "FAILED" in report, label
+    assert "conv-leak" not in report
+    assert "LEAK" not in report
+    assert "nonce-leak" not in report
+    assert not any(c == "ai_chat.inspect_dom" for c, _, _ in t.calls), label
+
+
+def test_phase732_content_js_count_only_never_reads_text_content_via_node() -> None:
+    script_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "chatgpt_content.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+let listener = null;
+function makeLink(href) {{
+  return {{
+    getAttribute(name) {{ return name === 'href' ? href : null; }},
+    get textContent() {{ throw new Error('MUST NOT READ textContent in count_only mode'); }},
+  }};
+}}
+const links = [
+  makeLink('/c/secretConv0001'),
+  makeLink('/c/secretConv0001'),  // duplicate
+  makeLink('/c/secretConv0002?ref=sidebar'),
+  makeLink('/invalid-short'),
+];
+const ctx = {{
+  window: {{
+    location: {{ origin: 'https://chatgpt.com', pathname: '/c/secretConv0001' }},
+    getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+    HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
+  }},
+  document: {{
+    title: 'SECRET TITLE',
+    querySelector() {{ return null; }},
+    querySelectorAll(sel) {{
+      if (sel === 'nav a[href*="/c/"]') return links;
+      return [];
+    }},
+  }},
+  Event: function Event(t) {{ this.type = t; }},
+  InputEvent: function InputEvent(t) {{ this.type = t; }},
+  crypto: require('crypto').webcrypto,
+  chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+  setTimeout, clearTimeout, Date, console,
+}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+listener({{ cmd: 'ai_chat.list_conversations', params: {{ app: 'chatgpt', query: '', count_only: true }} }}, null, (res) => {{
+  console.log(JSON.stringify(res));
+}});
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+    assert data == {"ok": True, "conversation_count": 2}
+    dumped = json.dumps(data)
+    assert "secretConv" not in dumped
+    assert "SECRET TITLE" not in dumped
+    assert "document_nonce" not in dumped
+
+
+def test_phase732_background_js_count_only_attaches_only_tab_and_origin_via_node() -> None:
+    bg_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "background.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+let posted = null;
+const ctx = {{
+  chrome: {{
+    runtime: {{
+      onStartup: {{ addListener() {{}} }},
+      onInstalled: {{ addListener() {{}} }},
+      connectNative() {{
+        return {{
+          onMessage: {{ addListener() {{}} }},
+          onDisconnect: {{ addListener() {{}} }},
+          postMessage(m) {{ posted = m; }},
+        }};
+      }},
+      lastError: null,
+    }},
+    tabs: {{
+      async query() {{ return [{{ id: 42, url: 'https://chatgpt.com/c/aaa', incognito: false }}]; }},
+      async sendMessage() {{ return {{ ok: true, conversation_count: 5 }}; }},
+    }},
+    alarms: {{ create() {{}}, onAlarm: {{ addListener() {{}} }} }},
+  }},
+  setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {{}}, Date, console,
+}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(bg_path))}, 'utf8'), ctx);
+(async () => {{
+  await ctx.handleChatGPTCommand('req-1', 'ai_chat.list_conversations', {{ app: 'chatgpt', query: '', count_only: true, tab_id: 42 }});
+  console.log(JSON.stringify(posted));
+}})();
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+    assert data == {
+        "id": "req-1",
+        "ok": True,
+        "conversation_count": 5,
+        "tab_id": 42,
+        "origin": "https://chatgpt.com",
+    }
+
 

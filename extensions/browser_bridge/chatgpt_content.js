@@ -201,8 +201,19 @@
 
   function handleListConversations(params) {
     assertOrigin();
-    const query = String(params?.query || "").trim().toLowerCase();
     const links = Array.from(document.querySelectorAll('nav a[href*="/c/"]'));
+    if (params?.count_only === true) {
+      const seen = new Set();
+      for (const a of links) {
+        const href = a.getAttribute("href") || "";
+        const m = href.match(/\/c\/([A-Za-z0-9_-]{8,128})(?:[/?#]|$)/);
+        if (!m) continue;
+        seen.add(m[1]);
+        if (seen.size >= 50) break;
+      }
+      return { ok: true, conversation_count: Math.min(seen.size, 50) };
+    }
+    const query = String(params?.query || "").trim().toLowerCase();
     const seen = new Set();
     const items = [];
     for (const a of links) {

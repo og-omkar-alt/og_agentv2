@@ -706,16 +706,30 @@ class BrowserBridgeSkill:
             lines.append("Status: FAILED — Incomplete or invalid ChatGPT destination identity.")
             return False, "\n".join(lines)
 
-        # B. Conversation listing count only (no titles or contents), pinned to captured tab_id
-        listed, err_b = _safe_send("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "tab_id": tab_id})
+        # B. Strictly count-only conversation listing (no titles, IDs, or nonces), pinned to captured tab_id
+        listed, err_b = _safe_send(
+            "ai_chat.list_conversations",
+            {"app": "chatgpt", "query": "", "count_only": True, "tab_id": tab_id},
+        )
         if listed is None:
             lines.append(f"Conversation listing: FAILED — {err_b}")
             return False, "\n".join(lines)
-        convs = listed.get("conversations")
-        if not isinstance(convs, list):
-            lines.append("Conversation listing: FAILED — Invalid conversations list.")
+        if str(listed.get("origin") or "").strip() != "https://chatgpt.com":
+            lines.append("Conversation listing: FAILED — Origin mismatch.")
             return False, "\n".join(lines)
-        lines.append(f"Conversation listing count: {len(convs)}")
+        listed_tab_id = listed.get("tab_id")
+        if not (isinstance(listed_tab_id, int) and not isinstance(listed_tab_id, bool) and listed_tab_id == tab_id):
+            lines.append("Conversation listing: FAILED — Tab ID mismatch during listing.")
+            return False, "\n".join(lines)
+        forbidden_list_keys = {"conversations", "conversation_id", "title", "url", "document_nonce", "text", "messages"}
+        if any(k in listed for k in forbidden_list_keys):
+            lines.append("Conversation listing: FAILED — Unexpected conversation metadata returned in count-only mode.")
+            return False, "\n".join(lines)
+        conv_count = listed.get("conversation_count")
+        if not (isinstance(conv_count, int) and not isinstance(conv_count, bool) and 0 <= conv_count <= 50):
+            lines.append("Conversation listing: FAILED — Invalid conversation count.")
+            return False, "\n".join(lines)
+        lines.append(f"Conversation listing count: {conv_count}")
 
         # C. Read-only DOM selector availability (no text extracted), pinned to captured tab_id
         dom, err_c = _safe_send("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": tab_id})

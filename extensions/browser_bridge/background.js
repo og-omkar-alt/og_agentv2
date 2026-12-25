@@ -497,8 +497,13 @@ async function handleChatGPTCommand(id, cmd, params) {
     out.tab_id = tab.id;
     out.origin = CHATGPT_ORIGIN;
   }
-  if (out.ok && cmd === "ai_chat.list_conversations" && Array.isArray(out.conversations)) {
-    out.conversations = out.conversations.map((c) => ({ ...c, tab_id: tab.id, origin: CHATGPT_ORIGIN }));
+  if (out.ok && cmd === "ai_chat.list_conversations") {
+    if (safeParams.count_only === true) {
+      out.tab_id = tab.id;
+      out.origin = CHATGPT_ORIGIN;
+    } else if (Array.isArray(out.conversations)) {
+      out.conversations = out.conversations.map((c) => ({ ...c, tab_id: tab.id, origin: CHATGPT_ORIGIN }));
+    }
   }
   nativePort.postMessage({ id, ...out });
 }
