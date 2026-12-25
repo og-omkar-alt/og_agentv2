@@ -12,6 +12,14 @@ class DraftDispatchStatus(str, Enum):
     UNCERTAIN = "UNCERTAIN"
     NOT_DISPATCHED = "NOT_DISPATCHED"
 
+
+class DraftDispatchError(RuntimeError):
+    """Structured exception carrying explicit dispatch status across driver/gateway."""
+
+    def __init__(self, message: str, dispatch_status: DraftDispatchStatus = DraftDispatchStatus.UNCERTAIN) -> None:
+        super().__init__(message)
+        self.dispatch_status = dispatch_status
+
 from core.models import ActionOrigin, ActionRequest, EffectType, ExecutionTier, PolicyDecision
 from skills.browser_bridge import BrowserBridgeResult, BrowserBridgeSkill, WebWhatsAppChat, filter_bound_whatsapp_chats, verify_alias_in_user_prompt
 
@@ -180,9 +188,9 @@ class BrowserGatewayDriver:
                     draft_params,
                     timeout_sec=self._bridge._settings.request_timeout_sec,
                 )
-        except Exception:
+        except Exception as exc:
             self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-dispatch")
-            raise
+            raise DraftDispatchError(str(exc), dispatch_status=DraftDispatchStatus.UNCERTAIN) from exc
         if response.get("not_dispatched"):
             if response.get("cancelled"):
                 self._bridge._policy._audit.update_external_review_state(

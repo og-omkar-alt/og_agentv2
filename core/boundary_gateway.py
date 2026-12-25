@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from core.models import AuditRecord
 from core.storage import AuditStore
-from core.browser_gateway_driver import BoundChat, BrowserGatewayDriver
+from core.browser_gateway_driver import BoundChat, BrowserGatewayDriver, DraftDispatchError, DraftDispatchStatus
 from core.memory_store import MemoryStore
 from core.models import ActionOrigin, ActionRequest, EffectType, ExecutionTier
 
@@ -262,6 +262,7 @@ class BoundaryGateway:
         validated = schema.validate(params)
         started = time.perf_counter()
         operation_ok = False
+        entered_driver_fill = False
         try:
             if schema.driver == "local_file" and schema.effects == ("read_only_local",):
                 self._checkpoint("before_dispatch")
@@ -319,6 +320,7 @@ class BoundaryGateway:
                     created = self._bound_created.pop(str(validated["bound_id"]), None)
                     if bound is None or created is None or time.monotonic() - created > 60:
                         raise ValueError("unknown, expired, or already used chat binding")
+                    entered_driver_fill = True
                     res = self._browser.fill_draft(bound, str(validated["message"]), provenance,
                         consumed_untrusted_data, used_llm,
                         before_dispatch=lambda: self._checkpoint("before_dispatch"),
@@ -338,11 +340,12 @@ class BoundaryGateway:
                 raise PermissionError("unsupported driver/effect")
         except Exception as exc:
             if operation == "web_whatsapp.fill_draft":
-                d_status = (
-                    "NOT_DISPATCHED"
-                    if isinstance(exc, (PermissionError, ValueError))
-                    else "UNCERTAIN"
-                )
+                if isinstance(exc, DraftDispatchError):
+                    d_status = exc.dispatch_status.value
+                elif not entered_driver_fill:
+                    d_status = DraftDispatchStatus.NOT_DISPATCHED.value
+                else:
+                    d_status = DraftDispatchStatus.UNCERTAIN.value
                 result, decision, reason = (
                     {"message": str(exc), "dispatch_status": d_status},
                     "DENY_POLICY",
