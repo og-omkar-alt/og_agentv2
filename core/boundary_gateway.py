@@ -39,7 +39,7 @@ class OperationSchema:
         if set(raw) != {"name", "effects", "parameters", "driver"}:
             raise ValueError("schema has missing or extra fields")
         effects = raw["effects"]
-        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x in {"read_only_local", "read_only_web", "external_send", "file_write"} for x in effects):
+        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x in {"read_only_local", "read_only_web", "external_send", "file_write", "os_state", "ui_input"} for x in effects):
             raise ValueError("operation must declare exactly one effect class")
         params = raw["parameters"]
         if not isinstance(params, (list, tuple)):
@@ -147,7 +147,7 @@ class BoundaryGateway:
                  browser_driver: BrowserGatewayDriver | None = None, policy=None,
                  memory_path: str | Path | None = None,
                  planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b",
-                 local_finder=None):
+                 local_finder=None, ai_chat_backend=None, instagram_backend=None, desktop_apps=None):
         self._root = Path(root).resolve()
         self._audit = audit
         self._kill = kill_switch or KillSwitch()
@@ -166,11 +166,32 @@ class BoundaryGateway:
         self._policy = policy
         self._memory = MemoryStore(memory_path or (self._root / ".agent_memory.json"))
         self._local_finder = local_finder
+        self._ai_chat = ai_chat_backend
+        self._instagram = instagram_backend
+        self._desktop = desktop_apps
         if browser_driver is not None:
             self._schemas.update({
                 "web_whatsapp.search_chats": OperationSchema.load({"name": "web_whatsapp.search_chats", "effects": ["read_only_web"], "driver": "browser_bridge", "parameters": [{"name": "alias", "kind": "string", "max_length": 60}]}),
                 "web_whatsapp.fill_draft": OperationSchema.load({"name": "web_whatsapp.fill_draft", "effects": ["external_send"], "driver": "browser_bridge", "parameters": [{"name": "bound_id", "kind": "string", "max_length": 64}, {"name": "message", "kind": "string", "max_length": 1000}]}),
                 "web_gmail.search": GMAIL_SEARCH_SCHEMA,
+            })
+        if ai_chat_backend is not None:
+            self._schemas.update({
+                "ai_chat.list_conversations": OperationSchema.load({"name": "ai_chat.list_conversations", "effects": ["read_only_web"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}, {"name": "query", "kind": "string", "max_length": 160}]}),
+                "ai_chat.submit_prompt": OperationSchema.load({"name": "ai_chat.submit_prompt", "effects": ["external_send"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}, {"name": "expected_conversation", "kind": "string", "max_length": 160}, {"name": "prompt", "kind": "string", "max_length": 16000}, {"name": "provenance", "kind": "string", "max_length": 240, "required": False}]}),
+            })
+        if instagram_backend is not None:
+            self._schemas.update({
+                "instagram.inspect_reel": OperationSchema.load({"name": "instagram.inspect_reel", "effects": ["read_only_web"], "driver": "instagram", "parameters": []}),
+                "instagram.like_reel": OperationSchema.load({"name": "instagram.like_reel", "effects": ["ui_input"], "driver": "instagram", "parameters": [{"name": "expected_reel_id", "kind": "string", "max_length": 120}, {"name": "context", "kind": "string", "max_length": 400, "required": False}]}),
+            })
+        if desktop_apps is not None:
+            self._schemas.update({
+                "desktop.list_windows": OperationSchema.load({"name": "desktop.list_windows", "effects": ["read_only_local"], "driver": "desktop", "parameters": []}),
+                "desktop.open_app": OperationSchema.load({"name": "desktop.open_app", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "app_name", "kind": "string", "max_length": 120}, {"name": "arg", "kind": "string", "max_length": 512, "required": False}]}),
+                "desktop.open_file": OperationSchema.load({"name": "desktop.open_file", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]}),
+                "desktop.open_folder": OperationSchema.load({"name": "desktop.open_folder", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]}),
+                "desktop.focus_window": OperationSchema.load({"name": "desktop.focus_window", "effects": ["ui_input"], "driver": "desktop", "parameters": [{"name": "title_substring", "kind": "string", "max_length": 200}]}),
             })
         self.__file_driver = _LocalFileDriver(self._root)
 
@@ -336,6 +357,153 @@ class BoundaryGateway:
                 entry = self.approve_memory_entry(str(validated["text"]), original_prompt)
                 result, decision, reason = entry, "ALLOW_USER", "Memory entry saved after explicit approval"
                 operation_ok = True
+            elif schema.driver == "ai_chat" and self._ai_chat is not None:
+                if operation == "ai_chat.list_conversations" and schema.effects == ("read_only_web",):
+                    self._checkpoint("before_dispatch")
+                    convs = self._ai_chat.list_conversations(str(validated["app"]), str(validated["query"]))
+                    result = [{"conversation_id": c.conversation_id, "title": c.title, "app": c.app} for c in convs]
+                    decision, reason, operation_ok = "ALLOW", "listed AI chat conversations", True
+                elif operation == "ai_chat.submit_prompt" and schema.effects == ("external_send",):
+                    if self._policy is None:
+                        raise PermissionError("ai_chat.submit_prompt requires PolicyEngine")
+                    app_name = str(validated["app"]).strip().lower()
+                    expected_conv = str(validated["expected_conversation"]).strip()
+                    prompt_text = str(validated["prompt"])
+                    prov = str(validated.get("provenance") or provenance)
+                    active_title = self._ai_chat.get_active_conversation_title(app_name)
+                    if active_title.strip().casefold() != expected_conv.casefold():
+                        result = {"message": f"Destination conversation changed: active '{active_title}' != expected '{expected_conv}'."}
+                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                    else:
+                        envelope = (
+                            f"External AI chat submission\n"
+                            f"Provider: {app_name}\n"
+                            f"Destination conversation: {expected_conv}\n"
+                            f"Provenance: {prov}\n"
+                            f"Exact message:\n{prompt_text}"
+                        )
+                        origin = ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT
+                        pol = self._policy.evaluate(ActionRequest(
+                            skill="ai_chat", action="submit_prompt",
+                            tier=ExecutionTier.TIER_3_LOCAL_LLM if origin == ActionOrigin.LLM_PLANNER else ExecutionTier.TIER_1_UIA_DOM,
+                            effect=EffectType.EXTERNAL_SEND, origin=origin,
+                            consumed_untrusted_data=bool(consumed_untrusted_data),
+                            target_summary=envelope,
+                        ))
+                        review_id = self._audit.log_external_review(
+                            f"AI Chat ({app_name})", expected_conv, envelope, pol.decision.value,
+                            "approved-confirmation-complete" if pol.allowed else "blocked-or-denied",
+                        )
+                        if not pol.allowed:
+                            result = {"message": f"[{pol.decision.value}] {pol.reason}"}
+                            decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                        else:
+                            # Revalidate destination conversation immediately before dispatch.
+                            active_now = self._ai_chat.get_active_conversation_title(app_name)
+                            if active_now.strip().casefold() != expected_conv.casefold():
+                                self._audit.update_external_review_state(review_id, "ABORTED_TOCTOU", "destination-changed-before-submit")
+                                result = {"message": f"Destination conversation changed before dispatch: '{active_now}' != '{expected_conv}'."}
+                                decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                            else:
+                                self._checkpoint("before_dispatch")
+                                ok_sub = bool(self._ai_chat.submit_prompt(app_name, prompt_text))
+                                self._audit.update_external_review_state(review_id, pol.decision.value if ok_sub else "UNCERTAIN", "submitted" if ok_sub else "submit-failed")
+                                result = {"message": "Prompt submitted." if ok_sub else "Prompt submission failed."}
+                                decision = pol.decision.value if ok_sub else "ABORTED_TOCTOU"
+                                reason, operation_ok = result["message"], ok_sub
+                else:
+                    raise PermissionError("ai_chat operation/effect mismatch")
+            elif schema.driver == "instagram" and self._instagram is not None:
+                if operation == "instagram.inspect_reel" and schema.effects == ("read_only_web",):
+                    self._checkpoint("before_dispatch")
+                    reel = self._instagram.get_first_visible_reel()
+                    result = None if reel is None else {"reel_id": reel.reel_id, "is_liked": reel.is_liked, "visible": reel.visible}
+                    decision, reason, operation_ok = "ALLOW", "inspected first visible reel", reel is not None
+                elif operation == "instagram.like_reel" and schema.effects == ("ui_input",):
+                    if self._policy is None:
+                        raise PermissionError("instagram.like_reel requires PolicyEngine")
+                    expected_id = str(validated["expected_reel_id"]).strip()
+                    ctx = str(validated.get("context") or "").strip()
+                    current = self._instagram.get_first_visible_reel()
+                    if current is None or not current.visible or current.reel_id != expected_id:
+                        result = {"message": f"Reel identity changed or unavailable (expected '{expected_id}')."}
+                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                    elif current.is_liked:
+                        result = {"message": f"Reel '{expected_id}' is already liked; skipped click.", "skipped_already_liked": True}
+                        decision, reason, operation_ok = "ALLOW", result["message"], True
+                    else:
+                        envelope = (
+                            f"Instagram Reels Like\n"
+                            f"Destination reel ID: {expected_id}\n"
+                            f"Current liked state: {current.is_liked}\n"
+                            f"Context: {ctx or '(none provided)'}"
+                        )
+                        pol = self._policy.evaluate(ActionRequest(
+                            skill="instagram", action="like_reel",
+                            tier=ExecutionTier.TIER_1_UIA_DOM, effect=EffectType.UI_INPUT,
+                            origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                            consumed_untrusted_data=bool(consumed_untrusted_data),
+                            target_summary=envelope,
+                        ))
+                        if not pol.allowed:
+                            result = {"message": f"[{pol.decision.value}] {pol.reason}"}
+                            decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                        else:
+                            # Re-read immediately before click to prevent toggling the wrong reel.
+                            fresh_reel = self._instagram.get_first_visible_reel()
+                            if fresh_reel is None or not fresh_reel.visible or fresh_reel.reel_id != expected_id:
+                                result = {"message": f"Reel identity changed before Like click (expected '{expected_id}')."}
+                                decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                            elif fresh_reel.is_liked:
+                                result = {"message": f"Reel '{expected_id}' became liked; skipped click.", "skipped_already_liked": True}
+                                decision, reason, operation_ok = "ALLOW", result["message"], True
+                            else:
+                                self._checkpoint("before_dispatch")
+                                clicked = bool(self._instagram.click_like(expected_id))
+                                after = self._instagram.get_reel_state(expected_id)
+                                verified = bool(clicked and after is not None and after.is_liked)
+                                result = {"message": f"Liked and verified reel '{expected_id}'." if verified else "Failed to verify reel liked state."}
+                                decision = pol.decision.value if verified else "ABORTED_TOCTOU"
+                                reason, operation_ok = result["message"], verified
+                else:
+                    raise PermissionError("instagram operation/effect mismatch")
+            elif schema.driver == "desktop" and self._desktop is not None:
+                if operation == "desktop.list_windows" and schema.effects == ("read_only_local",):
+                    self._checkpoint("before_dispatch")
+                    wins = self._desktop.list_windows()
+                    result = [{"hwnd": w.hwnd, "title": w.title} for w in wins]
+                    decision, reason, operation_ok = "ALLOW", "listed visible desktop windows", True
+                elif operation in ("desktop.open_app", "desktop.open_file", "desktop.open_folder", "desktop.focus_window"):
+                    if self._policy is None:
+                        raise PermissionError(f"{operation} requires PolicyEngine")
+                    eff = EffectType.UI_INPUT if operation == "desktop.focus_window" else EffectType.OS_STATE
+                    summary = f"{operation}: {validated}"
+                    pol = self._policy.evaluate(ActionRequest(
+                        skill="desktop", action=operation.split(".", 1)[1],
+                        tier=ExecutionTier.TIER_0_OS_API, effect=eff,
+                        origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                        consumed_untrusted_data=bool(consumed_untrusted_data),
+                        target_summary=summary,
+                    ))
+                    if not pol.allowed:
+                        result = {"message": f"[{pol.decision.value}] {pol.reason}"}
+                        decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                    else:
+                        self._checkpoint("before_dispatch")
+                        if operation == "desktop.open_app":
+                            arg_s = str(validated["arg"]) if "arg" in validated and validated["arg"] else None
+                            sr = self._desktop.open_app(str(validated["app_name"]), args=[arg_s] if arg_s else None)
+                        elif operation == "desktop.open_file":
+                            sr = self._desktop.open_file(str(validated["path"]))
+                        elif operation == "desktop.open_folder":
+                            sr = self._desktop.open_folder(str(validated["path"]))
+                        else:
+                            sr = self._desktop.focus_window(str(validated["title_substring"]))
+                        result = {"message": sr.message}
+                        decision = pol.decision.value if sr.ok else "DENY_POLICY"
+                        reason, operation_ok = sr.message, sr.ok
+                else:
+                    raise PermissionError("desktop operation/effect mismatch")
             else:
                 raise PermissionError("unsupported driver/effect")
         except Exception as exc:

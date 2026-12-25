@@ -51,6 +51,7 @@ def build_chatgpt_to_gemini_steps(
     send_to_gemini: bool = True,
     runner: DynamicWorkflowRunner | None = None,
     generation_timeout_sec: float = 120.0,
+    gateway=None,
 ) -> list[StepDef]:
     """Build ordered, verified steps for transferring a ChatGPT response to an existing Gemini chat."""
     guard = runner.duplicate_guard if runner is not None else None
@@ -149,6 +150,12 @@ def build_chatgpt_to_gemini_steps(
             return StepOutcome(ok=False, summary="", error="Missing extracted source_response.")
         if not send_to_gemini:
             return StepOutcome(ok=True, summary="Prepared response without sending.", verified=True)
+        if gateway is None:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Blocked: ai_chat.submit_prompt requires BoundaryGateway authorization.",
+            )
         if guard is not None:
             key = guard.make_key("gemini", target, resp_text)
             if guard.already_sent(key):
@@ -157,8 +164,24 @@ def build_chatgpt_to_gemini_steps(
                     summary="Skipped duplicate send (already sent and verified).",
                     verified=True,
                 )
-        if not backend.submit_prompt("gemini", resp_text):
-            return StepOutcome(ok=False, summary="", error="Failed to send response to Gemini.", recoverable=True)
+        # Extracted ChatGPT response is strictly untrusted LLM-derived data:
+        # NEVER downgrade consumed_untrusted_data or origin!
+        gw_res = gateway.execute(
+            {
+                "operation": "ai_chat.submit_prompt",
+                "params": {
+                    "app": "gemini",
+                    "expected_conversation": target,
+                    "prompt": resp_text,
+                    "provenance": "Extracted from ChatGPT assistant response (untrusted LLM output).",
+                },
+            },
+            used_llm=True,
+            consumed_untrusted_data=True,
+        )
+        if not gw_res.get("ok"):
+            msg = gw_res.get("results", {}).get("message", "Blocked by gateway policy.") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
+            return StepOutcome(ok=False, summary="", error=msg, recoverable=False)
         excerpt = resp_text.strip()[:80]
         verified = backend.verify_message_present("gemini", excerpt)
         if not verified:
@@ -177,7 +200,7 @@ def build_chatgpt_to_gemini_steps(
         StepDef("select_gemini", "Locate existing Gemini conversation", "ai_chat_bridge", _select_gemini_conv,
                 depends_on=("open_gemini",)),
         StepDef("send_gemini", "Paste, send and verify in Gemini", "ai_chat_bridge", _send_and_verify_gemini,
-                depends_on=("select_gemini",), requires_authorization=send_to_gemini),
+                depends_on=("select_gemini",)),
     ]
 
 
@@ -187,9 +210,9 @@ def run_chatgpt_to_gemini(
     target_conversation_title: str,
     *,
     send_to_gemini: bool = True,
-    authorized: bool = False,
     runner: DynamicWorkflowRunner | None = None,
     cancel_event: threading.Event | None = None,
+    gateway=None,
 ) -> TaskReport:
     wf_runner = runner or DynamicWorkflowRunner()
     steps = build_chatgpt_to_gemini_steps(
@@ -198,10 +221,10 @@ def run_chatgpt_to_gemini(
         target_conversation_title=target_conversation_title,
         send_to_gemini=send_to_gemini,
         runner=wf_runner,
+        gateway=gateway,
     )
     return wf_runner.run(
         instruction=f"ChatGPT -> Gemini ('{target_conversation_title}')",
         steps=steps,
         cancel_event=cancel_event,
-        authorized_external_side_effects=authorized,
     )

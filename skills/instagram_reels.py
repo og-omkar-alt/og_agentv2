@@ -33,6 +33,7 @@ def build_like_first_reel_steps(
     backend: InstagramBackend,
     *,
     like_requested: bool = True,
+    gateway=None,
 ) -> list[StepDef]:
     def _open_ig(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
         ok = backend.open_instagram()
@@ -57,18 +58,29 @@ def build_like_first_reel_steps(
                 summary=f"Reel {reel.reel_id} is already liked; skipped click to avoid toggling off.",
                 verified=True,
             )
-        if not backend.click_like(reel.reel_id):
-            return StepOutcome(ok=False, summary="", error="Failed to click Like button.", recoverable=True)
-        after = backend.get_reel_state(reel.reel_id)
-        if after is None or not after.is_liked:
-            return StepOutcome(ok=False, summary="", error="Could not verify liked state after click.")
-        return StepOutcome(ok=True, summary=f"Liked and verified reel {reel.reel_id}.", verified=True)
+        if gateway is None:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Blocked: instagram.like_reel requires BoundaryGateway authorization.",
+            )
+        gw_res = gateway.execute(
+            {
+                "operation": "instagram.like_reel",
+                "params": {"expected_reel_id": reel.reel_id, "context": "First visible Instagram reel"},
+            },
+            used_llm=False,
+        )
+        msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
+        if not gw_res.get("ok"):
+            return StepOutcome(ok=False, summary="", error=msg or "Instagram Like blocked by gateway.", recoverable=False)
+        return StepOutcome(ok=True, summary=msg or f"Liked and verified reel {reel.reel_id}.", verified=True)
 
     return [
         StepDef("open_ig", "Open Instagram", "instagram_reels", _open_ig, max_retries=1),
         StepDef("open_reels", "Open Reels", "instagram_reels", _open_reels, depends_on=("open_ig",), max_retries=1),
         StepDef("like_reel", "Identify and like first visible reel", "instagram_reels", _identify_and_like,
-                depends_on=("open_reels",), requires_authorization=like_requested),
+                depends_on=("open_reels",)),
     ]
 
 
@@ -76,15 +88,14 @@ def run_like_first_reel(
     backend: InstagramBackend,
     *,
     like_requested: bool = True,
-    authorized: bool = False,
     runner: DynamicWorkflowRunner | None = None,
     cancel_event: threading.Event | None = None,
+    gateway=None,
 ) -> TaskReport:
     wf_runner = runner or DynamicWorkflowRunner()
-    steps = build_like_first_reel_steps(backend, like_requested=like_requested)
+    steps = build_like_first_reel_steps(backend, like_requested=like_requested, gateway=gateway)
     return wf_runner.run(
         instruction="Open Instagram Reels and like first visible reel",
         steps=steps,
         cancel_event=cancel_event,
-        authorized_external_side_effects=authorized,
     )
