@@ -565,3 +565,35 @@ def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_
     )
     assert not r_cancel["ok"] and r_cancel["decision"] == "CANCELLED"
     assert gw_cancel._bound_ai_convs == {}
+
+
+def test_start_new_chat_fails_closed_when_previous_identity_is_unknown(tmp_path: Path) -> None:
+    pol, audit = _policy(approve=True)
+
+    for label, prev_ref in (
+        ("missing", None),
+        ("empty_id", ConversationRef("   ", "Blank", "chatgpt")),
+        ("wrong_provider", ConversationRef("prev_1", "Wrong", "gemini")),
+    ):
+        starts = {"count": 0}
+
+        class _BadBaselineAI(_FakeAIChat):
+            def __init__(self, ref):
+                super().__init__()
+                self._ref = ref
+
+            def start_new_chat(self, app_name: str) -> bool:
+                starts["count"] += 1
+                return True
+
+            def get_active_conversation(self, app_name: str) -> ConversationRef | None:
+                return self._ref
+
+        ai = _BadBaselineAI(prev_ref)
+        gw = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai)
+        res = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+        assert not res["ok"], f"Expected failure for {label}"
+        assert res["decision"] == "ABORTED_TOCTOU", f"Unexpected decision for {label}: {res}"
+        assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+        assert starts["count"] == 0, f"start_new_chat should not be called for {label}"
+        assert gw._bound_ai_convs == {}, f"No binding allowed for {label}"

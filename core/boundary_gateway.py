@@ -206,13 +206,19 @@ class BoundaryGateway:
     def _wait_for_new_ai_conversation(
         self,
         app_name: str,
-        previous_id: str | None,
+        previous_id: str,
         cancel_event=None,
         timeout_sec: float = 0.5,
         poll_interval_sec: float = 0.02,
         required_stable_reads: int = 2,
     ) -> tuple[Any | None, str, bool]:
-        """Poll until a genuinely new, stable, provider-matching conversation ID is observed."""
+        """Poll until a genuinely new, stable, provider-matching conversation ID is observed.
+
+        Requires a trustworthy non-empty `previous_id`; never accepts any stable ID
+        when the baseline is missing.
+        """
+        if not str(previous_id or "").strip():
+            return None, "Cannot verify a new conversation without a valid previous conversation ID.", False
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
         last_candidate_id = ""
         stable_count = 0
@@ -227,7 +233,7 @@ class BoundaryGateway:
             )
             if valid:
                 cid = str(ref.conversation_id).strip()
-                if previous_id is not None and cid == previous_id:
+                if cid == previous_id:
                     last_candidate_id = ""
                     stable_count = 0
                 elif cid == last_candidate_id:
@@ -463,41 +469,48 @@ class BoundaryGateway:
                                     if prev_ref is not None
                                     and str(prev_ref.app).strip().lower() == app_name
                                     and str(prev_ref.conversation_id).strip()
-                                    else None
+                                    else ""
                                 )
-                                ok_op = bool(self._ai_chat.start_new_chat(app_name))
-                                if not ok_op:
-                                    result = {"message": "Failed to start new chat.", "dispatch_status": "UNCERTAIN"}
+                                if not previous_id:
+                                    result = {
+                                        "message": "Cannot verify previous active conversation identity; refusing to start new chat.",
+                                        "dispatch_status": "NOT_DISPATCHED",
+                                    }
                                     decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                                 else:
-                                    active_ref, wait_err, was_cancelled = self._wait_for_new_ai_conversation(
-                                        app_name, previous_id, cancel_event=cancel_event
-                                    )
-                                    if active_ref is None:
-                                        result = {
-                                            "message": wait_err,
-                                            "dispatch_status": "NOT_DISPATCHED" if was_cancelled else "UNCERTAIN",
-                                        }
-                                        decision = "CANCELLED" if was_cancelled else "ABORTED_TOCTOU"
-                                        reason, operation_ok = wait_err, False
+                                    ok_op = bool(self._ai_chat.start_new_chat(app_name))
+                                    if not ok_op:
+                                        result = {"message": "Failed to start new chat.", "dispatch_status": "UNCERTAIN"}
+                                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                                     else:
-                                        import secrets
-                                        now = time.monotonic()
-                                        for k, (_r, ts) in list(self._bound_ai_convs.items()):
-                                            if now - ts > 60:
-                                                self._bound_ai_convs.pop(k, None)
-                                        bid = secrets.token_urlsafe(24)
-                                        self._bound_ai_convs[bid] = (active_ref, now)
-                                        if len(self._bound_ai_convs) > 64:
-                                            oldest = min(self._bound_ai_convs, key=lambda k: self._bound_ai_convs[k][1])
-                                            self._bound_ai_convs.pop(oldest, None)
-                                        result = {
-                                            "message": f"Started new chat '{active_ref.title}' ({active_ref.conversation_id}).",
-                                            "binding_id": bid,
-                                            "conversation": {"conversation_id": active_ref.conversation_id, "title": active_ref.title, "app": active_ref.app},
-                                            "dispatch_status": "COMPLETED",
-                                        }
-                                        decision, reason, operation_ok = pol.decision.value, result["message"], True
+                                        active_ref, wait_err, was_cancelled = self._wait_for_new_ai_conversation(
+                                            app_name, previous_id, cancel_event=cancel_event
+                                        )
+                                        if active_ref is None:
+                                            result = {
+                                                "message": wait_err,
+                                                "dispatch_status": "NOT_DISPATCHED" if was_cancelled else "UNCERTAIN",
+                                            }
+                                            decision = "CANCELLED" if was_cancelled else "ABORTED_TOCTOU"
+                                            reason, operation_ok = wait_err, False
+                                        else:
+                                            import secrets
+                                            now = time.monotonic()
+                                            for k, (_r, ts) in list(self._bound_ai_convs.items()):
+                                                if now - ts > 60:
+                                                    self._bound_ai_convs.pop(k, None)
+                                            bid = secrets.token_urlsafe(24)
+                                            self._bound_ai_convs[bid] = (active_ref, now)
+                                            if len(self._bound_ai_convs) > 64:
+                                                oldest = min(self._bound_ai_convs, key=lambda k: self._bound_ai_convs[k][1])
+                                                self._bound_ai_convs.pop(oldest, None)
+                                            result = {
+                                                "message": f"Started new chat '{active_ref.title}' ({active_ref.conversation_id}).",
+                                                "binding_id": bid,
+                                                "conversation": {"conversation_id": active_ref.conversation_id, "title": active_ref.title, "app": active_ref.app},
+                                                "dispatch_status": "COMPLETED",
+                                            }
+                                            decision, reason, operation_ok = pol.decision.value, result["message"], True
                             else:
                                 from skills.ai_chat_bridge import ConversationRef
                                 app_name = str(validated["app"]).strip().lower()
