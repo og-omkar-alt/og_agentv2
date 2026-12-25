@@ -134,20 +134,39 @@ class BrowserGatewayDriver:
                 dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         # The extension independently re-reads the active header and aborts on a
         # mismatch immediately before filling. It has no Send/Enter code path.
-        try:
-            if before_dispatch is not None:
+        if before_dispatch is not None:
+            try:
                 before_dispatch()
-            if cancel_event is not None and cancel_event.is_set():
-                self._bridge._policy._audit.update_external_review_state(review_id, "CANCELLED", "cancelled-before-draft-fill")
-                return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
-                    "Cancelled before transmitting WhatsApp draft command.", chats=(chat,),
-                    dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
-            draft_params = {
-                "chat_id": chat.chat_id, "search_alias": bound.alias,
-                "expected_display_name": chat.display_name,
-                "expected_snippet": chat.last_message_snippet,
-                "message": message,
-            }
+            except Exception as exc:
+                self._bridge._policy._audit.update_external_review_state(
+                    review_id, "ABORTED", "blocked-before-draft-dispatch"
+                )
+                return BrowserBridgeResult(
+                    False,
+                    PolicyDecision.DENY_POLICY.value,
+                    str(exc),
+                    chats=(chat,),
+                    dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value,
+                )
+        if cancel_event is not None and cancel_event.is_set():
+            self._bridge._policy._audit.update_external_review_state(
+                review_id, "CANCELLED", "cancelled-before-draft-fill"
+            )
+            return BrowserBridgeResult(
+                False,
+                PolicyDecision.ABORTED_TOCTOU.value,
+                "Cancelled before transmitting WhatsApp draft command.",
+                chats=(chat,),
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value,
+            )
+        draft_params = {
+            "chat_id": chat.chat_id,
+            "search_alias": bound.alias,
+            "expected_display_name": chat.display_name,
+            "expected_snippet": chat.last_message_snippet,
+            "message": message,
+        }
+        try:
             if _accepts_cancel_event(self._bridge._transport.send_command):
                 response = self._bridge._transport.send_command(
                     "whatsapp.fill_draft",

@@ -337,7 +337,19 @@ class BoundaryGateway:
             else:
                 raise PermissionError("unsupported driver/effect")
         except Exception as exc:
-            result, decision, reason = [], "DENY_POLICY", str(exc)
+            if operation == "web_whatsapp.fill_draft":
+                d_status = (
+                    "NOT_DISPATCHED"
+                    if isinstance(exc, (PermissionError, ValueError))
+                    else "UNCERTAIN"
+                )
+                result, decision, reason = (
+                    {"message": str(exc), "dispatch_status": d_status},
+                    "DENY_POLICY",
+                    str(exc),
+                )
+            else:
+                result, decision, reason = [], "DENY_POLICY", str(exc)
             operation_ok = False
         target = str(validated.get("query", validated.get("alias", "")))
         self._audit.log(AuditRecord(AuditRecord.now_iso(), "planner_process", schema.driver, operation,
