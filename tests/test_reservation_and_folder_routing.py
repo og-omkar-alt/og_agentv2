@@ -74,7 +74,6 @@ def test_retry_after_in_flight_fails_closed_while_committed_skips_cleanly() -> N
         contact_name="Nimish",
         search_chats_fn=_search,
         fill_draft_fn=lambda *_: (False, "Browser bridge timed out after 35s.", False),
-        authorized=True,
         runner=runner,
     )
     assert not rep_timeout.ok
@@ -86,7 +85,6 @@ def test_retry_after_in_flight_fails_closed_while_committed_skips_cleanly() -> N
         contact_name="Nimish",
         search_chats_fn=_search,
         fill_draft_fn=lambda *_: (True, "should not run", True),
-        authorized=True,
         runner=runner,
     )
     assert not rep_inflight.ok
@@ -101,7 +99,6 @@ def test_retry_after_in_flight_fails_closed_while_committed_skips_cleanly() -> N
         contact_name="Nimish",
         search_chats_fn=_search,
         fill_draft_fn=lambda *_: (True, "should not run", True),
-        authorized=True,
         runner=runner,
     )
     assert rep_committed.ok

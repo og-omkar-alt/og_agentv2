@@ -79,6 +79,7 @@ def test_e2e_loopback_whatsapp_draft_cancellation_retains_in_flight(tmp_path: Pa
     daemon.privacy._context_provider = lambda: ForegroundContext(
         process_name="code.exe", window_title="Chrome"
     )
+    daemon.browser_bridge._owned_server._settings.port = 0
     daemon.browser_bridge._owned_server._token_path = tmp_path / "bridge_token.json"
     port = daemon.browser_bridge.start()
 
@@ -278,7 +279,6 @@ def test_type_error_inside_fill_draft_never_retries_command() -> None:
         contact_name="Nimish",
         search_chats_fn=lambda _a, cancel_event=None: (True, [WebWhatsAppChat("1", "Nimish Rao", "hi")], ""),
         fill_draft_fn=_boom_type_error,
-        authorized=True,
     )
     assert not rep.ok
     assert calls["count"] == 1
@@ -370,6 +370,7 @@ def test_cancel_between_driver_check_and_transport_send_releases_reservation(tmp
         confirm_callback=lambda _r, _why: True,
     )
     daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    daemon.browser_bridge._owned_server._settings.port = 0
     daemon.browser_bridge._owned_server._token_path = tmp_path / "bridge_token.json"
     port = daemon.browser_bridge.start()
 

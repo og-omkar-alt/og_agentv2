@@ -122,7 +122,6 @@ def test_4_delayed_compose_keeps_reservation_on_uncertain_timeout() -> None:
         contact_name="Nimish",
         search_chats_fn=_search_chats,
         fill_draft_fn=_timeout_fill,
-        authorized=True,
         runner=runner,
     )
     assert not rep.ok
@@ -178,7 +177,6 @@ def test_6_cancellation_during_youtube_and_whatsapp_stops_before_draft() -> None
         contact_name="Nimish",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
         cancel_event=cancel,
     )
     assert rep.status == StepStatus.CANCELLED
