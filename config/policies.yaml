@@ -143,6 +143,15 @@ skills:
   ai_chat.list_conversations:
     risk_tier: "safe"
     shadow_mode: false
+  ai_chat.open_app:
+    risk_tier: "ask"
+    shadow_mode: false
+  ai_chat.start_new_chat:
+    risk_tier: "ask"
+    shadow_mode: false
+  ai_chat.open_conversation:
+    risk_tier: "ask"
+    shadow_mode: false
   ai_chat.submit_prompt:
     risk_tier: "ask"
     shadow_mode: false
@@ -162,6 +171,9 @@ skills:
     risk_tier: "ask"
     shadow_mode: false
   desktop.open_folder:
+    risk_tier: "ask"
+    shadow_mode: false
+  desktop.reveal_file:
     risk_tier: "ask"
     shadow_mode: false
   desktop.focus_window:

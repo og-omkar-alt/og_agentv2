@@ -608,17 +608,12 @@ class AgentController:
 
         if kind == "finder_reveal":
             file_path = str(payload.get("path", ""))
-            req = ActionRequest(
-                skill="local_finder",
-                action="reveal",
-                tier=ExecutionTier.TIER_0_OS_API,
-                effect=EffectType.READ_ONLY_LOCAL,
-                target_summary=f"Reveal file in Explorer: {file_path}",
+            gw = self.daemon.boundary_gateway.execute(
+                {"operation": "desktop.reveal_file", "params": {"path": file_path}},
+                used_llm=False,
             )
-            pol = self.daemon.policy.evaluate(req)
-            if not pol.allowed:
-                return f"[{pol.decision.value}] {pol.reason}", False
-            return self.daemon.local_finder.reveal_in_explorer(file_path).message, False
+            msg = gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
+            return msg or f"[{gw.get('decision', 'DENY_POLICY')}] Reveal blocked.", False
 
         if kind == "set_supervisor":
             enabled = bool(payload.get("enabled", False))

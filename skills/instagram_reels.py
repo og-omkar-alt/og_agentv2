@@ -45,8 +45,12 @@ def build_like_first_reel_steps(
         return StepOutcome(ok=ok, summary="Reels opened" if ok else "", verified=ok,
                            error="" if ok else "Failed to open Instagram Reels.", recoverable=True)
 
-    def _identify_and_like(v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
+    def _identify_and_like(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before inspecting Instagram reel.")
         reel = backend.get_first_visible_reel()
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled during Instagram reel inspection.")
         if reel is None or not reel.visible:
             return StepOutcome(ok=False, summary="", error="No visible reel found.", recoverable=True)
         v.set("reel_id", reel.reel_id)
@@ -70,6 +74,7 @@ def build_like_first_reel_steps(
                 "params": {"expected_reel_id": reel.reel_id, "context": "First visible Instagram reel"},
             },
             used_llm=False,
+            cancel_event=cancel,
         )
         msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
         if not gw_res.get("ok"):
