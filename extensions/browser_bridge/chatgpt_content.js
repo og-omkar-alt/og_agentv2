@@ -163,6 +163,37 @@
     };
   }
 
+  function inspectConversationIdentitySummary() {
+    assertOrigin();
+    const pathname = window.location.pathname || "/";
+    if (CONVERSATION_PATH_RE.test(pathname)) {
+      return {
+        ok: true,
+        origin: CHATGPT_ORIGIN,
+        document_nonce: DOCUMENT_NONCE,
+        is_blank_new_chat: false,
+      };
+    }
+
+    const composer = getComposer();
+    const msgCount = getMessageElements(null).length;
+    if ((pathname === "/" || pathname === "") && composer && msgCount === 0) {
+      return {
+        ok: true,
+        origin: CHATGPT_ORIGIN,
+        document_nonce: DOCUMENT_NONCE,
+        is_blank_new_chat: true,
+      };
+    }
+
+    return {
+      ok: false,
+      error: "Unable to verify ChatGPT conversation state.",
+      origin: CHATGPT_ORIGIN,
+      document_nonce: DOCUMENT_NONCE,
+    };
+  }
+
   function matchesExpectedDestination(identity, expected) {
     if (!identity || !identity.ok) {
       return { ok: false, error: identity?.error || "Active conversation identity could not be verified." };
@@ -544,7 +575,9 @@
       const params = msg.params && typeof msg.params === "object" ? msg.params : {};
       switch (msg.cmd) {
         case "ai_chat.get_active_conversation":
-          return inspectConversationIdentity();
+          return params?.identity_summary_only === true
+            ? inspectConversationIdentitySummary()
+            : inspectConversationIdentity();
         case "ai_chat.list_conversations":
           return handleListConversations(params);
         case "ai_chat.open_app":

@@ -26,9 +26,7 @@ class _FakeReadOnlyTransport:
                 "origin": "https://chatgpt.com",
                 "tab_id": 42,
                 "document_nonce": "nonce-secret-should-not-print",
-                "conversation_id": "conv-abc-123456",
                 "is_blank_new_chat": False,
-                "title": "SECRET CONVERSATION TITLE",
             },
             "ai_chat.list_conversations": {
                 "ok": True,
@@ -99,7 +97,6 @@ def test_readonly_check_valid_existing_conversation_and_no_leakage() -> None:
     assert "Tab ID valid: True (42)" in report
     assert "Document nonce present: True" in report
     assert "Conversation state: existing-conversation" in report
-    assert "Conversation ID present: True" in report
     assert "Conversation listing count: 2" in report
     assert "#prompt-textarea: True" in report
     assert 'button[data-testid="send-button"]: True' in report
@@ -112,9 +109,9 @@ def test_readonly_check_valid_existing_conversation_and_no_leakage() -> None:
     assert "nonce-secret-should-not-print" not in report
     assert "conv-abc-123456" not in report
 
-    # Exact commands, params (pinned to captured tab_id, count_only=True), timeouts, and zero submit/navigation calls
+    # Exact commands, params (summary_only=True, count_only=True, pinned tab_id), timeouts, and zero submit/navigation calls
     assert t.calls == [
-        ("ai_chat.get_active_conversation", {"app": "chatgpt"}, 10.0),
+        ("ai_chat.get_active_conversation", {"app": "chatgpt", "identity_summary_only": True}, 10.0),
         ("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "count_only": True, "tab_id": 42}, 10.0),
         ("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": 42}, 10.0),
     ]
@@ -127,7 +124,6 @@ def test_readonly_check_blank_new_chat_and_empty_listing() -> None:
         "origin": "https://chatgpt.com",
         "tab_id": 7,
         "document_nonce": "nonce-blank-1",
-        "conversation_id": "",
         "is_blank_new_chat": True,
     }
     t._responses["ai_chat.list_conversations"] = {
@@ -159,9 +155,9 @@ def test_readonly_check_blank_new_chat_and_empty_listing() -> None:
 @pytest.mark.parametrize(
     "bad_ident",
     [
-        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 0, "document_nonce": "n", "conversation_id": "c1", "is_blank_new_chat": False},
-        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 5, "document_nonce": "", "conversation_id": "c1", "is_blank_new_chat": False},
-        {"ok": True, "origin": "https://evil.example", "tab_id": 5, "document_nonce": "n", "conversation_id": "c1", "is_blank_new_chat": False},
+        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 0, "document_nonce": "n", "is_blank_new_chat": False},
+        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 5, "document_nonce": "", "is_blank_new_chat": False},
+        {"ok": True, "origin": "https://evil.example", "tab_id": 5, "document_nonce": "n", "is_blank_new_chat": False},
         {"ok": False, "error": "Ambiguous ChatGPT tabs: found 2 open tabs."},
     ],
 )
@@ -479,5 +475,92 @@ vm.runInContext(fs.readFileSync({json.dumps(str(bg_path))}, 'utf8'), ctx);
         "tab_id": 42,
         "origin": "https://chatgpt.com",
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3.3 — Minimize Active Conversation Identity Data Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "label,bad_ident",
+    [
+        ("has_conversation_id", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n", "is_blank_new_chat": False, "conversation_id": "conv-leak"}),
+        ("has_title", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n", "is_blank_new_chat": False, "title": "PRIVATE TITLE"}),
+        ("has_url", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n", "is_blank_new_chat": False, "url": "https://chatgpt.com/c/leak"}),
+        ("bool_int", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n", "is_blank_new_chat": 1}),
+        ("bool_str", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n", "is_blank_new_chat": "false"}),
+        ("bool_missing", {"ok": True, "origin": "https://chatgpt.com", "tab_id": 42, "document_nonce": "n"}),
+    ],
+)
+def test_phase733_summary_only_rejects_unexpected_metadata_and_bad_bool(label: str, bad_ident: dict[str, Any]) -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.get_active_conversation"] = bad_ident
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is False, label
+    assert "FAILED" in report, label
+    assert "conv-leak" not in report
+    assert "PRIVATE TITLE" not in report
+    assert not any(c in ("ai_chat.list_conversations", "ai_chat.inspect_dom") for c, _, _ in t.calls), label
+
+
+def test_phase733_content_js_identity_summary_existing_and_blank_via_node() -> None:
+    script_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "chatgpt_content.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+function run(pathname) {{
+  let listener = null;
+  const composer = {{
+    isConnected: true, disabled: false, tagName: 'TEXTAREA',
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({{ width: 100, height: 40 }}),
+  }};
+  const ctx = {{
+    window: {{
+      location: {{ origin: 'https://chatgpt.com', pathname }},
+      getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+      HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
+    }},
+    document: {{
+      get title() {{ throw new Error('MUST NOT READ document.title in summary mode'); }},
+      querySelector(sel) {{
+        if (sel.includes('nav a')) throw new Error('MUST NOT READ sidebar links in summary mode');
+        if (sel.includes('prompt-textarea')) return composer;
+        return null;
+      }},
+      querySelectorAll() {{ return []; }},
+    }},
+    Event: function Event(t) {{ this.type = t; }},
+    InputEvent: function InputEvent(t) {{ this.type = t; }},
+    crypto: require('crypto').webcrypto,
+    chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+    setTimeout, clearTimeout, Date, console,
+  }};
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+  return new Promise((resolve) => {{
+    listener({{ cmd: 'ai_chat.get_active_conversation', params: {{ app: 'chatgpt', identity_summary_only: true }} }}, null, resolve);
+  }});
+}}
+Promise.all([run('/c/secretConvId999'), run('/')]).then(([existing, blank]) => {{
+  console.log(JSON.stringify({{ existing, blank }}));
+}});
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+    expected_keys = {"ok", "origin", "document_nonce", "is_blank_new_chat"}
+    assert set(data["existing"].keys()) == expected_keys
+    assert data["existing"]["ok"] is True
+    assert data["existing"]["origin"] == "https://chatgpt.com"
+    assert data["existing"]["is_blank_new_chat"] is False
+    assert bool(data["existing"]["document_nonce"])
+    assert "secretConvId999" not in json.dumps(data["existing"])
+
+    assert set(data["blank"].keys()) == expected_keys
+    assert data["blank"]["ok"] is True
+    assert data["blank"]["origin"] == "https://chatgpt.com"
+    assert data["blank"]["is_blank_new_chat"] is True
+    assert bool(data["blank"]["document_nonce"])
+
 
 

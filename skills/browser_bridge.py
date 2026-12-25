@@ -678,31 +678,37 @@ class BrowserBridgeSkill:
                 return None, redact_audit_summary(str(err or "Command failed."))[:160]
             return r, ""
 
-        # A. Active conversation identity
-        ident, err_a = _safe_send("ai_chat.get_active_conversation", {"app": "chatgpt"})
+        # A. Minimal active conversation identity summary (no conversation_id or title)
+        ident, err_a = _safe_send(
+            "ai_chat.get_active_conversation",
+            {"app": "chatgpt", "identity_summary_only": True},
+        )
         if ident is None:
             lines.append(f"Active ChatGPT tab: FAILED — {err_a}")
+            return False, "\n".join(lines)
+
+        forbidden_ident_keys = {"conversation_id", "title", "url", "app", "messages", "text"}
+        if any(k in ident for k in forbidden_ident_keys):
+            lines.append("Active ChatGPT tab: FAILED — Unexpected conversation metadata returned in summary-only mode.")
             return False, "\n".join(lines)
 
         origin = str(ident.get("origin") or "").strip()
         tab_id = ident.get("tab_id")
         doc_nonce = str(ident.get("document_nonce") or "").strip()
         nonce_present = bool(doc_nonce)
-        is_blank = bool(ident.get("is_blank_new_chat", False))
-        cid_present = bool(str(ident.get("conversation_id") or "").strip())
+        is_blank_raw = ident.get("is_blank_new_chat")
+        is_blank_ok = type(is_blank_raw) is bool
         origin_ok = origin == "https://chatgpt.com"
         tab_ok = isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0
-        state_ok = (not cid_present) if is_blank else cid_present
 
         lines.extend([
             "Active ChatGPT tab: FOUND",
             f"Origin valid (https://chatgpt.com): {origin_ok}",
             f"Tab ID valid: {tab_ok} ({tab_id if tab_ok else 'invalid'})",
             f"Document nonce present: {nonce_present}",
-            f"Conversation state: {'blank-new-chat' if is_blank else 'existing-conversation'}",
-            f"Conversation ID present: {cid_present}",
+            f"Conversation state: {('blank-new-chat' if is_blank_raw else 'existing-conversation') if is_blank_ok else 'invalid'}",
         ])
-        if not (origin_ok and tab_ok and nonce_present and state_ok):
+        if not (origin_ok and tab_ok and nonce_present and is_blank_ok):
             lines.append("Status: FAILED — Incomplete or invalid ChatGPT destination identity.")
             return False, "\n".join(lines)
 
