@@ -555,7 +555,16 @@ class LocalBrowserBridgeServer:
                         "error": f"Browser bridge timed out after {wait_sec:.0f}s.",
                     }
                 ev.wait(timeout=min(0.05, remaining))
-            return box[0] if box else {"ok": False, "error": "Empty browser bridge response."}
+            if not box:
+                return {"ok": False, "error": "Empty browser bridge response."}
+            raw_resp = box[0]
+            if not isinstance(raw_resp, dict):
+                return {"ok": False, "error": "Invalid browser bridge response envelope."}
+            if "id" in raw_resp:
+                if raw_resp.get("id") != req_id:
+                    return {"ok": False, "error": "Browser bridge response ID mismatch."}
+                return {k: v for k, v in raw_resp.items() if k != "id"}
+            return dict(raw_resp)
         except Exception as exc:
             return {"ok": False, "error": f"Browser bridge IPC failed: {exc}"}
         finally:

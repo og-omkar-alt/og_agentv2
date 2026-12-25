@@ -616,3 +616,126 @@ def test_phase734_exact_response_schemas_enforced(
     assert "nonce-secret-should-not-print" not in report
     if next_forbidden is not None:
         assert not any(c == next_forbidden for c, _, _ in t.calls), label
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3.5 — Native Messaging Response Envelope Normalization Tests
+# ---------------------------------------------------------------------------
+
+def test_phase735_loopback_bridge_strips_id_and_passes_exact_readonly_schemas(tmp_path) -> None:
+    import socket
+    import threading
+    from skills.browser_bridge import LocalBrowserBridgeServer, _recv_tcp_frame, _send_tcp_frame
+
+    token_file = tmp_path / "bridge_token.json"
+    settings = BrowserBridgeSettings(enabled=True, port=0, token_file=str(token_file), request_timeout_sec=5.0)
+    srv = LocalBrowserBridgeServer(settings)
+    port = srv.start()
+    stop_ev = threading.Event()
+    meta = json.loads(token_file.read_text(encoding="utf-8"))
+
+    def _fake_chrome() -> None:
+        mb = int(meta["max_frame_bytes"])
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            _send_tcp_frame(sock, {"type": "auth", "token": meta["token"]}, max_bytes=mb)
+            ack = _recv_tcp_frame(sock, max_bytes=mb)
+            assert ack and ack.get("type") == "auth_ok"
+            sock.settimeout(0.5)
+            while not stop_ev.is_set():
+                try:
+                    msg = _recv_tcp_frame(sock, max_bytes=mb)
+                except socket.timeout:
+                    continue
+                if msg is None:
+                    break
+                rid = msg["id"]
+                cmd = msg["cmd"]
+                if cmd == "ping":
+                    _send_tcp_frame(sock, {"id": rid, "ok": True, "pong": True}, max_bytes=mb)
+                elif cmd == "ai_chat.get_active_conversation":
+                    _send_tcp_frame(sock, {
+                        "id": rid,
+                        "ok": True,
+                        "origin": "https://chatgpt.com",
+                        "tab_id": 42,
+                        "document_nonce": "nonce-loopback-1",
+                        "is_blank_new_chat": False,
+                    }, max_bytes=mb)
+                elif cmd == "ai_chat.list_conversations":
+                    _send_tcp_frame(sock, {
+                        "id": rid,
+                        "ok": True,
+                        "origin": "https://chatgpt.com",
+                        "tab_id": 42,
+                        "conversation_count": 3,
+                    }, max_bytes=mb)
+                elif cmd == "ai_chat.inspect_dom":
+                    _send_tcp_frame(sock, {
+                        "id": rid,
+                        "ok": True,
+                        "origin": "https://chatgpt.com",
+                        "tab_id": 42,
+                        "document_nonce": "nonce-loopback-1",
+                        "selectors": {
+                            "prompt_textarea": True,
+                            "send_button": True,
+                            "message_author_role": True,
+                            "sidebar_links": True,
+                        },
+                        "sidebar_link_count": 3,
+                    }, max_bytes=mb)
+
+    t = threading.Thread(target=_fake_chrome, daemon=True)
+    t.start()
+    try:
+        # Wait for fake Chrome client to authenticate
+        import time
+        deadline = time.monotonic() + 3.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert srv.is_connected
+
+        # 1. Exact ping payload has NO transport `id`
+        ping_resp = srv.send_command("ping", {}, timeout_sec=5.0)
+        assert ping_resp == {"ok": True, "pong": True}
+        assert "id" not in ping_resp
+
+        # 2. Full read-only diagnostic passes exact schemas end-to-end through loopback server
+        cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+        audit = AuditStore(":memory:")
+        privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("chrome.exe", "ChatGPT"))
+        policy = PolicyEngine(cfg, audit, privacy)
+        skill = BrowserBridgeSkill(policy=policy, settings=settings, transport=srv)
+        ok, report = skill.chatgpt_readonly_check()
+        assert ok is True, report
+        assert "Conversation listing count: 3" in report
+        assert "nonce-loopback-1" not in report
+    finally:
+        stop_ev.set()
+        srv.stop()
+        t.join(timeout=2.0)
+
+
+def test_phase735_mismatched_response_id_fails_closed() -> None:
+    import threading
+    from skills.browser_bridge import LocalBrowserBridgeServer
+
+    settings = BrowserBridgeSettings(enabled=True, port=0, request_timeout_sec=2.0)
+    srv = LocalBrowserBridgeServer(settings)
+
+    class _FakeConn:
+        def sendall(self, _data: bytes) -> None:
+            with srv._pending_lock:
+                for _rid, (ev, box) in list(srv._pending.items()):
+                    box.append({"id": "req_WRONG", "ok": True, "pong": True})
+                    ev.set()
+
+    with srv._client_lock:
+        srv._client_sock = _FakeConn()  # type: ignore[assignment]
+    try:
+        resp = srv.send_command("ping", {}, timeout_sec=2.0)
+        assert resp["ok"] is False
+        assert "mismatch" in resp["error"].lower()
+    finally:
+        with srv._client_lock:
+            srv._client_sock = None
