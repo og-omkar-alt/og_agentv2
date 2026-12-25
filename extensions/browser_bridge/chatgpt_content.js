@@ -557,7 +557,7 @@
       origin: CHATGPT_ORIGIN,
       document_nonce: DOCUMENT_NONCE,
       selectors: {
-        prompt_textarea: Boolean(document.querySelector("#prompt-textarea")),
+        prompt_textarea: Boolean(getComposer()),
         send_button: Boolean(document.querySelector('button[data-testid="send-button"]')),
         message_author_role: Boolean(document.querySelector("[data-message-author-role]")),
         sidebar_links: sidebarCount > 0,

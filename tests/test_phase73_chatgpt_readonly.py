@@ -208,52 +208,65 @@ def test_chatgpt_content_js_inspect_dom_via_node() -> None:
     harness = rf"""
 const fs = require('fs');
 const vm = require('vm');
-let listener = null;
-const ctx = {{
-  window: {{
-    location: {{ origin: 'https://chatgpt.com', pathname: '/c/convTest12345' }},
-    getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
-    HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
-  }},
-  document: {{
-    title: 'SECRET PAGE TITLE',
-    querySelector(sel) {{
-      if (sel === '#prompt-textarea') return {{ id: 'prompt-textarea' }};
-      if (sel === '[data-message-author-role]') return {{ innerText: 'SECRET MESSAGE BODY' }};
-      return null;
+function runCase(matchSel) {{
+  let listener = null;
+  const visibleComposer = {{
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({{ width: 200, height: 40 }}),
+  }};
+  const ctx = {{
+    window: {{
+      location: {{ origin: 'https://chatgpt.com', pathname: '/c/convTest12345' }},
+      getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+      HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
     }},
-    querySelectorAll(sel) {{
-      if (sel === 'nav a[href*="/c/"]') return Array.from({{ length: 65 }}, (_, i) => ({{ textContent: 'PRIVATE-' + i }}));
-      return [];
+    document: {{
+      title: 'SECRET PAGE TITLE',
+      querySelector(sel) {{
+        if (sel === matchSel) return visibleComposer;
+        if (sel === '[data-message-author-role]') return {{ innerText: 'SECRET MESSAGE BODY' }};
+        return null;
+      }},
+      querySelectorAll(sel) {{
+        if (sel === 'nav a[href*="/c/"]') return Array.from({{ length: 65 }}, (_, i) => ({{ textContent: 'PRIVATE-' + i }}));
+        return [];
+      }},
     }},
-  }},
-  Event: function Event(t) {{ this.type = t; }},
-  InputEvent: function InputEvent(t) {{ this.type = t; }},
-  crypto: require('crypto').webcrypto,
-  chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
-  setTimeout, clearTimeout, Date, console,
-}};
-vm.createContext(ctx);
-vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
-listener({{ cmd: 'ai_chat.inspect_dom', params: {{}} }}, null, (res) => {{
-  console.log(JSON.stringify(res));
+    Event: function Event(t) {{ this.type = t; }},
+    InputEvent: function InputEvent(t) {{ this.type = t; }},
+    crypto: require('crypto').webcrypto,
+    chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+    setTimeout, clearTimeout, Date, console,
+  }};
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+  return new Promise((resolve) => {{
+    listener({{ cmd: 'ai_chat.inspect_dom', params: {{}} }}, null, resolve);
+  }});
+}}
+Promise.all([runCase('#prompt-textarea'), runCase('main [contenteditable="true"]')]).then(([legacy, ce]) => {{
+  console.log(JSON.stringify({{ legacy, ce }}));
 }});
 """
     proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
-    data = json.loads(proc.stdout)
-    assert data["ok"] is True
-    assert data["origin"] == "https://chatgpt.com"
-    assert data["selectors"] == {
-        "prompt_textarea": True,
-        "send_button": False,
-        "message_author_role": True,
-        "sidebar_links": True,
-    }
-    assert data["sidebar_link_count"] == 50  # bounded
-    dumped = json.dumps(data)
-    assert "SECRET MESSAGE BODY" not in dumped
-    assert "SECRET PAGE TITLE" not in dumped
-    assert "PRIVATE-" not in dumped
+    both = json.loads(proc.stdout)
+    for key in ("legacy", "ce"):
+        data = both[key]
+        assert data["ok"] is True
+        assert data["origin"] == "https://chatgpt.com"
+        assert data["selectors"] == {
+            "prompt_textarea": True,
+            "send_button": False,
+            "message_author_role": True,
+            "sidebar_links": True,
+        }
+        assert data["sidebar_link_count"] == 50  # bounded
+        dumped = json.dumps(data)
+        assert "SECRET MESSAGE BODY" not in dumped
+        assert "SECRET PAGE TITLE" not in dumped
+        assert "PRIVATE-" not in dumped
 
 
 # ---------------------------------------------------------------------------
