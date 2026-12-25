@@ -477,11 +477,20 @@ class LocalBrowserBridgeServer:
         if cmd in FORBIDDEN_SEND_COMMANDS or cmd not in ALLOWED_BRIDGE_COMMANDS:
             raise ValueError(f"Blocked forbidden browser bridge command: '{cmd}'")
         if cancel_event is not None and cancel_event.is_set():
-            return {"ok": False, "cancelled": True, "error": "Cancelled before sending browser command."}
+            return {
+                "ok": False,
+                "cancelled": True,
+                "not_dispatched": True,
+                "error": "Cancelled before sending browser command.",
+            }
         with self._client_lock:
             conn = self._client_sock
         if conn is None:
-            return {"ok": False, "error": "Browser extension is not connected."}
+            return {
+                "ok": False,
+                "not_dispatched": True,
+                "error": "Browser extension is not connected.",
+            }
 
         wait_sec = timeout_sec if timeout_sec is not None else self._settings.request_timeout_sec
         with self._pending_lock:
@@ -493,6 +502,13 @@ class LocalBrowserBridgeServer:
 
         try:
             with self._client_send_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "not_dispatched": True,
+                        "error": "Cancelled before sending browser command.",
+                    }
                 _send_tcp_frame(
                     conn,
                     {"id": req_id, "cmd": cmd, "params": params},

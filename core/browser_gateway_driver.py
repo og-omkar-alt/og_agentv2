@@ -162,8 +162,24 @@ class BrowserGatewayDriver:
                     timeout_sec=self._bridge._settings.request_timeout_sec,
                 )
         except Exception:
-            self._bridge._policy._audit.update_external_review_state(review_id, "ABORTED", "approved-but-dispatch-aborted")
+            self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-dispatch")
             raise
+        if response.get("not_dispatched"):
+            if response.get("cancelled"):
+                self._bridge._policy._audit.update_external_review_state(
+                    review_id, "CANCELLED", "cancelled-before-draft-fill"
+                )
+            else:
+                self._bridge._policy._audit.update_external_review_state(
+                    review_id, "ABORTED", "not-dispatched-before-draft-fill"
+                )
+            return BrowserBridgeResult(
+                False,
+                PolicyDecision.ABORTED_TOCTOU.value,
+                response.get("error", "Draft was not dispatched."),
+                chats=(chat,),
+                dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value,
+            )
         if response.get("cancelled") or response.get("uncertain") or response.get("timed_out"):
             self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "cancelled-or-timeout-in-flight")
             return BrowserBridgeResult(
@@ -179,16 +195,10 @@ class BrowserGatewayDriver:
                 "[DENY_PRIVACY_BLIND_SPOT] Browser privacy guard blocked the fill.", chats=(chat,), blind_spot=True,
                 dispatch_status=DraftDispatchStatus.NOT_DISPATCHED.value)
         if not response.get("ok"):
-            self._bridge._policy._audit.update_external_review_state(review_id, PolicyDecision.ABORTED_TOCTOU.value, "aborted-before-draft-fill")
-            # Fail closed as UNCERTAIN unless transport explicitly reported not_dispatched.
-            d_status = (
-                DraftDispatchStatus.NOT_DISPATCHED.value
-                if response.get("not_dispatched")
-                else DraftDispatchStatus.UNCERTAIN.value
-            )
+            self._bridge._policy._audit.update_external_review_state(review_id, "UNCERTAIN", "ambiguous-dispatch-failure")
             return BrowserBridgeResult(False, PolicyDecision.ABORTED_TOCTOU.value,
                 f"Draft fill aborted: {response.get('error', 'bridge failure')}", chats=(chat,),
-                dispatch_status=d_status)
+                dispatch_status=DraftDispatchStatus.UNCERTAIN.value)
         self._bridge._policy._audit.update_external_review_state(review_id, pol.decision.value, "draft-filled-not-sent")
         return BrowserBridgeResult(True, pol.decision.value,
             f"Filled draft for {chat.display_name}. Review it in WhatsApp Web; it was not sent.", chats=(chat,),
