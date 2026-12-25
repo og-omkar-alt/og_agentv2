@@ -158,6 +158,12 @@ skills:
   instagram.inspect_reel:
     risk_tier: "safe"
     shadow_mode: false
+  instagram.open_app:
+    risk_tier: "ask"
+    shadow_mode: false
+  instagram.open_reels:
+    risk_tier: "ask"
+    shadow_mode: false
   instagram.like_reel:
     risk_tier: "ask"
     shadow_mode: false

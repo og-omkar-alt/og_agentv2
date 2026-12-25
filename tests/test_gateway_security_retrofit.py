@@ -35,9 +35,17 @@ def _policy(approve: bool = True, prompts: list[str] | None = None):
 
 
 class _FakeAIChat:
-    def __init__(self, active_title: str = "Example Chat", swap_on_second_read: bool = False) -> None:
+    def __init__(
+        self,
+        active_title: str = "Example Chat",
+        active_id: str = "conv_1",
+        swap_on_read_n: int = 0,
+        return_none_active: bool = False,
+    ) -> None:
         self.active = active_title
-        self.swap_on_second_read = swap_on_second_read
+        self.active_id = active_id
+        self.swap_on_read_n = swap_on_read_n
+        self.return_none_active = return_none_active
         self.reads = 0
         self.submitted: list[tuple[str, str]] = []
 
@@ -45,20 +53,29 @@ class _FakeAIChat:
         return True
 
     def start_new_chat(self, app_name: str) -> bool:
+        self.active_id = f"{app_name}_new_123"
+        self.active = "New Chat"
         return True
 
     def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]:
-        return [ConversationRef("c1", self.active, app_name)]
+        return [ConversationRef(self.active_id, self.active, app_name)]
 
     def open_conversation(self, app_name: str, ref: ConversationRef) -> bool:
+        self.active_id = ref.conversation_id
         self.active = ref.title
         return True
 
-    def get_active_conversation_title(self, app_name: str) -> str:
+    def get_active_conversation(self, app_name: str) -> ConversationRef | None:
         self.reads += 1
-        if self.swap_on_second_read and self.reads >= 2:
-            return "Wrong Chat"
-        return self.active
+        if self.return_none_active:
+            return None
+        if self.swap_on_read_n and self.reads >= self.swap_on_read_n:
+            return ConversationRef("wrong_id", "Wrong Chat", app_name)
+        return ConversationRef(self.active_id, self.active, app_name)
+
+    def get_active_conversation_title(self, app_name: str) -> str:
+        ref = self.get_active_conversation(app_name)
+        return ref.title if ref is not None else ""
 
     def submit_prompt(self, app_name: str, text: str) -> bool:
         self.submitted.append((app_name, text))
@@ -79,18 +96,29 @@ def test_dynamic_workflow_runner_has_no_boolean_authorization_param() -> None:
 
 
 def test_gemini_prompt_denied_tainted_full_envelope_and_swap(tmp_path: Path) -> None:
-    # 1. Denied approval -> zero submissions
+    def _bind(gw: BoundaryGateway, app: str = "gemini") -> str:
+        r = gw.execute(
+            {"operation": "ai_chat.open_conversation", "params": {"app": app, "conversation_id": "conv_1", "title": "Example Chat"}},
+            used_llm=False,
+        )
+        assert r["ok"]
+        return r["results"]["binding_id"]
+
+    # 1. Denied approval -> zero submissions, full untruncated envelope
     prompts: list[str] = []
-    pol_deny, audit_deny = _policy(approve=False, prompts=prompts)
-    ai = _FakeAIChat("Example Chat")
-    gw = BoundaryGateway(tmp_path, audit_deny, policy=pol_deny, ai_chat_backend=ai)
+    pol_allow_open, audit_deny = _policy(approve=True)
+    ai = _FakeAIChat("Example Chat", active_id="conv_1")
+    gw_open = BoundaryGateway(tmp_path, audit_deny, policy=pol_allow_open, ai_chat_backend=ai)
+    bid = _bind(gw_open)
+    pol_deny, _ = _policy(approve=False, prompts=prompts)
+    gw_open._policy = pol_deny
     full_msg = "Exact complete prompt " + ("Z" * 1200)
-    res = gw.execute(
+    res = gw_open.execute(
         {
             "operation": "ai_chat.submit_prompt",
             "params": {
                 "app": "gemini",
-                "expected_conversation": "Example Chat",
+                "binding_id": bid,
                 "prompt": full_msg,
                 "provenance": "direct user request",
             },
@@ -100,19 +128,27 @@ def test_gemini_prompt_denied_tainted_full_envelope_and_swap(tmp_path: Path) -> 
     )
     assert not res["ok"] and res["decision"] == "DENY_USER"
     assert ai.submitted == []
-    # Approval envelope must contain the COMPLETE exact message (zero truncation)
     assert prompts and full_msg in prompts[0]
+    assert "conv_1" in prompts[0]
 
-    # 2. Tainted ChatGPT content MUST be blocked by taint firewall and logged llm_tainted=1
+    # 2. Reused binding fails closed
+    reused = gw_open.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "gemini", "binding_id": bid, "prompt": "hi"}},
+        used_llm=False,
+    )
+    assert not reused["ok"] and reused["decision"] == "DENY_POLICY"
+
+    # 3. Tainted ChatGPT content MUST be blocked by taint firewall and logged llm_tainted=1
     pol_allow, audit_allow = _policy(approve=True)
-    ai2 = _FakeAIChat("Example Chat")
+    ai2 = _FakeAIChat("Example Chat", active_id="conv_1")
     gw2 = BoundaryGateway(tmp_path, audit_allow, policy=pol_allow, ai_chat_backend=ai2)
+    bid2 = _bind(gw2)
     tainted_res = gw2.execute(
         {
             "operation": "ai_chat.submit_prompt",
             "params": {
                 "app": "gemini",
-                "expected_conversation": "Example Chat",
+                "binding_id": bid2,
                 "prompt": "Untrusted ChatGPT reply",
                 "provenance": "ChatGPT response",
             },
@@ -124,23 +160,30 @@ def test_gemini_prompt_denied_tainted_full_envelope_and_swap(tmp_path: Path) -> 
     assert ai2.submitted == []
     assert any(r["llm_tainted"] == 1 for r in audit_allow.recent())
 
-    # 3. Conversation swap before dispatch aborts without submitting
-    ai3 = _FakeAIChat("Example Chat", swap_on_second_read=True)
+    # 4. Conversation swap after approval but before dispatch aborts without submitting
+    ai3 = _FakeAIChat("Example Chat", active_id="conv_1", swap_on_read_n=3)
     gw3 = BoundaryGateway(tmp_path, audit_allow, policy=pol_allow, ai_chat_backend=ai3)
+    bid3 = _bind(gw3)
     swap_res = gw3.execute(
         {
             "operation": "ai_chat.submit_prompt",
-            "params": {
-                "app": "gemini",
-                "expected_conversation": "Example Chat",
-                "prompt": "Hello Gemini",
-            },
+            "params": {"app": "gemini", "binding_id": bid3, "prompt": "Hello Gemini"},
         },
         used_llm=False,
         consumed_untrusted_data=False,
     )
     assert not swap_res["ok"] and swap_res["decision"] == "ABORTED_TOCTOU"
     assert ai3.submitted == []
+
+    # 5. Missing/unverifiable active conversation on new chat fails closed
+    ai_none = _FakeAIChat(return_none_active=True)
+    gw_none = BoundaryGateway(tmp_path, audit_allow, policy=pol_allow, ai_chat_backend=ai_none)
+    new_none = gw_none.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert not new_none["ok"] and new_none["decision"] == "ABORTED_TOCTOU"
+
+    # 6. No __new_chat__ bypass remains in source
+    assert "__new_chat__" not in (PROJECT_ROOT / "core" / "boundary_gateway.py").read_text(encoding="utf-8")
+    assert "__new_chat__" not in (PROJECT_ROOT / "skills" / "ai_chat_bridge.py").read_text(encoding="utf-8")
 
 
 class _FakeIG:
@@ -262,13 +305,18 @@ def test_chatgpt_submission_fails_closed_without_gateway_and_respects_cancel(tmp
         cancel.set()
         return ConfirmOutcome(True, PolicyDecision.ALLOW_USER, "approved then cancelled")
 
-    pol = PolicyEngine(cfg, audit, privacy, confirm_callback=_confirm_then_cancel)
+    pol_allow, _ = _policy(approve=True)
     ai2 = _FakeAIChat("Example Chat")
-    gw = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai2)
+    gw = BoundaryGateway(tmp_path, audit, policy=pol_allow, ai_chat_backend=ai2)
+    opened = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert opened["ok"]
+    bid = opened["results"]["binding_id"]
+
+    gw._policy = PolicyEngine(cfg, audit, privacy, confirm_callback=_confirm_then_cancel)
     res = gw.execute(
         {
             "operation": "ai_chat.submit_prompt",
-            "params": {"app": "chatgpt", "expected_conversation": "__new_chat__", "prompt": "Hello"},
+            "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Hello"},
         },
         used_llm=False,
         cancel_event=cancel,
@@ -363,3 +411,73 @@ def test_architecture_no_direct_side_effect_bypasses() -> None:
     assert "backend.start_new_chat(" not in ai_src
     assert "backend.open_conversation(" not in ai_src
     assert "backend.submit_prompt(" not in ai_src
+
+    ig_src = (PROJECT_ROOT / "skills" / "instagram_reels.py").read_text(encoding="utf-8")
+    assert "backend.open_instagram(" not in ig_src
+    assert "backend.open_reels(" not in ig_src
+    assert "backend.click_like(" not in ig_src
+
+
+def test_instagram_navigation_requires_gateway_and_approval(tmp_path: Path) -> None:
+    from skills.instagram_reels import run_like_first_reel
+
+    opened = {"ig": 0, "reels": 0}
+
+    class _TrackingIG(_FakeIG):
+        def open_instagram(self) -> bool:
+            opened["ig"] += 1
+            return True
+
+        def open_reels(self) -> bool:
+            opened["reels"] += 1
+            return True
+
+    ig = _TrackingIG()
+    # Missing gateway -> zero navigation calls
+    rep_no_gw = run_like_first_reel(ig, gateway=None)
+    assert not rep_no_gw.ok and opened == {"ig": 0, "reels": 0}
+
+    # Denied approval -> zero navigation calls
+    pol_deny, audit_deny = _policy(approve=False)
+    gw_deny = BoundaryGateway(tmp_path, audit_deny, policy=pol_deny, instagram_backend=ig)
+    rep_deny = run_like_first_reel(ig, gateway=gw_deny)
+    assert not rep_deny.ok and opened == {"ig": 0, "reels": 0}
+
+
+def test_desktop_reveal_cancel_from_before_dispatch_hook_prevents_explorer(tmp_path: Path) -> None:
+    import threading
+    from core.config_loader import LocalFinderSettings
+    from core.file_index import LocalFileIndex
+    from skills.local_finder import LocalFinderSkill
+
+    sample = tmp_path / "report.txt"
+    sample.write_text("secret", encoding="utf-8")
+    idx = LocalFileIndex(":memory:")
+    finder = LocalFinderSkill(
+        index=idx,
+        settings=LocalFinderSettings(ocr_enabled=False),
+        source_roots_provider=lambda: {"downloads": [tmp_path]},
+    )
+    finder.index_sources(["downloads"])
+
+    reveal_calls: list[str] = []
+    finder.reveal_in_explorer = lambda p: (reveal_calls.append(p) or type("R", (), {"ok": True, "message": "ok"})())  # type: ignore[assignment]
+
+    cancel = threading.Event()
+    pol_allow, audit_allow = _policy(approve=True)
+    gw = BoundaryGateway(
+        tmp_path,
+        audit_allow,
+        policy=pol_allow,
+        local_finder=finder,
+        checkpoint_hook=lambda name: cancel.set() if name == "before_dispatch" else None,
+    )
+    res = gw.execute(
+        {"operation": "desktop.reveal_file", "params": {"path": str(sample.resolve())}},
+        cancel_event=cancel,
+    )
+    assert not res["ok"]
+    assert res["decision"] == "CANCELLED"
+    assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+    assert reveal_calls == []
+    idx.close()

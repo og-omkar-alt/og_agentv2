@@ -35,15 +35,43 @@ def build_like_first_reel_steps(
     like_requested: bool = True,
     gateway=None,
 ) -> list[StepDef]:
-    def _open_ig(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
-        ok = backend.open_instagram()
+    def _open_ig(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before opening Instagram.")
+        if gateway is None:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Blocked: instagram.open_app requires BoundaryGateway authorization.",
+            )
+        gw_res = gateway.execute(
+            {"operation": "instagram.open_app", "params": {}},
+            used_llm=False,
+            cancel_event=cancel,
+        )
+        ok = bool(gw_res.get("ok"))
+        msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
         return StepOutcome(ok=ok, summary="Instagram opened" if ok else "", verified=ok,
-                           error="" if ok else "Failed to open Instagram.", recoverable=True)
+                           error="" if ok else (msg or "Failed to open Instagram."), recoverable=False)
 
-    def _open_reels(_v: WorkflowVariables, _c: threading.Event) -> StepOutcome:
-        ok = backend.open_reels()
+    def _open_reels(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+        if cancel.is_set():
+            return StepOutcome(ok=False, summary="", error="Cancelled before opening Instagram Reels.")
+        if gateway is None:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Blocked: instagram.open_reels requires BoundaryGateway authorization.",
+            )
+        gw_res = gateway.execute(
+            {"operation": "instagram.open_reels", "params": {}},
+            used_llm=False,
+            cancel_event=cancel,
+        )
+        ok = bool(gw_res.get("ok"))
+        msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
         return StepOutcome(ok=ok, summary="Reels opened" if ok else "", verified=ok,
-                           error="" if ok else "Failed to open Instagram Reels.", recoverable=True)
+                           error="" if ok else (msg or "Failed to open Instagram Reels."), recoverable=False)
 
     def _identify_and_like(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
         if cancel.is_set():

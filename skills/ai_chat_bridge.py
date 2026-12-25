@@ -37,6 +37,7 @@ class AIChatBackend(Protocol):
     def start_new_chat(self, app_name: str) -> bool: ...
     def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]: ...
     def open_conversation(self, app_name: str, ref: ConversationRef) -> bool: ...
+    def get_active_conversation(self, app_name: str) -> ConversationRef | None: ...
     def get_active_conversation_title(self, app_name: str) -> str: ...
     def submit_prompt(self, app_name: str, text: str) -> bool: ...
     def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult: ...
@@ -67,30 +68,37 @@ def build_chatgpt_to_gemini_steps(
         return StepOutcome(ok=ok, summary="ChatGPT opened" if ok else "", verified=ok,
                            error="" if ok else (msg or "Failed to open ChatGPT."), recoverable=False)
 
-    def _new_chat(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+    def _new_chat(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
         if cancel.is_set():
             return StepOutcome(ok=False, summary="", error="Cancelled before starting new ChatGPT chat.")
         if gateway is None:
             return StepOutcome(ok=False, summary="", error="Blocked: ai_chat.start_new_chat requires BoundaryGateway authorization.")
         gw_res = gateway.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}}, used_llm=False, cancel_event=cancel)
+        res_dict = gw_res.get("results", {}) if isinstance(gw_res.get("results"), dict) else {}
         ok = bool(gw_res.get("ok"))
-        msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
-        return StepOutcome(ok=ok, summary="Started new ChatGPT chat" if ok else "", verified=ok,
-                           error="" if ok else (msg or "Could not start new ChatGPT chat."), recoverable=False)
+        bid = str(res_dict.get("binding_id") or "")
+        msg = str(res_dict.get("message") or "")
+        if not ok or not bid:
+            return StepOutcome(ok=False, summary="", error=msg or "Could not verify new ChatGPT conversation identity.", recoverable=False)
+        v.extras["chatgpt_binding_id"] = bid
+        return StepOutcome(ok=True, summary=msg or "Started new ChatGPT chat", verified=True)
 
-    def _submit_chatgpt(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+    def _submit_chatgpt(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
         if not prompt.strip():
             return StepOutcome(ok=False, summary="", error="Prompt cannot be empty.")
         if cancel.is_set():
             return StepOutcome(ok=False, summary="", error="Cancelled before submitting prompt to ChatGPT.")
         if gateway is None:
             return StepOutcome(ok=False, summary="", error="Blocked: ai_chat.submit_prompt requires BoundaryGateway authorization.")
+        bid = str(v.extras.get("chatgpt_binding_id") or "")
+        if not bid:
+            return StepOutcome(ok=False, summary="", error="Missing gateway conversation binding for ChatGPT submission.")
         gw_res = gateway.execute(
             {
                 "operation": "ai_chat.submit_prompt",
                 "params": {
                     "app": "chatgpt",
-                    "expected_conversation": "__new_chat__",
+                    "binding_id": bid,
                     "prompt": prompt,
                     "provenance": "Direct user prompt for ChatGPT.",
                 },
@@ -177,22 +185,17 @@ def build_chatgpt_to_gemini_steps(
             used_llm=False,
             cancel_event=cancel,
         )
-        if not gw_res.get("ok"):
-            msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
+        res_dict = gw_res.get("results", {}) if isinstance(gw_res.get("results"), dict) else {}
+        bid = str(res_dict.get("binding_id") or "")
+        if not gw_res.get("ok") or not bid:
+            msg = str(res_dict.get("message") or "")
             return StepOutcome(ok=False, summary="", error=msg or f"Failed to open Gemini chat '{chosen.title}'.",
                                recoverable=False)
-        active = backend.get_active_conversation_title("gemini")
-        if active.strip().lower() != chosen.title.strip().lower():
-            return StepOutcome(
-                ok=False,
-                summary="",
-                error=f"Active Gemini conversation '{active}' did not match expected '{chosen.title}'.",
-            )
         return StepOutcome(
             ok=True,
             summary=f"Verified Gemini conversation: {chosen.title}",
             verified=True,
-            outputs={"target_conversation": chosen.title},
+            outputs={"target_conversation": chosen.title, "gemini_binding_id": bid},
         )
 
     def _send_and_verify_gemini(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
@@ -200,6 +203,7 @@ def build_chatgpt_to_gemini_steps(
             return StepOutcome(ok=False, summary="", error="Cancelled before sending to Gemini.")
         resp_text = v.source_response
         target = v.target_conversation
+        bid = str(v.extras.get("gemini_binding_id") or "")
         if not resp_text:
             return StepOutcome(ok=False, summary="", error="Missing extracted source_response.")
         if not send_to_gemini:
@@ -209,6 +213,12 @@ def build_chatgpt_to_gemini_steps(
                 ok=False,
                 summary="",
                 error="Blocked: ai_chat.submit_prompt requires BoundaryGateway authorization.",
+            )
+        if not bid:
+            return StepOutcome(
+                ok=False,
+                summary="",
+                error="Missing gateway conversation binding for Gemini submission.",
             )
         if guard is not None:
             key = guard.make_key("gemini", target, resp_text)
@@ -225,7 +235,7 @@ def build_chatgpt_to_gemini_steps(
                 "operation": "ai_chat.submit_prompt",
                 "params": {
                     "app": "gemini",
-                    "expected_conversation": target,
+                    "binding_id": bid,
                     "prompt": resp_text,
                     "provenance": "Extracted from ChatGPT assistant response (untrusted LLM output).",
                 },

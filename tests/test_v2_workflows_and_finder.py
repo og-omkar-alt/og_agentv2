@@ -260,6 +260,14 @@ class _MockAIChatBackend:
         self._active = ref.title
         return True
 
+    def get_active_conversation(self, app_name: str) -> ConversationRef | None:
+        if app_name == "chatgpt":
+            return ConversationRef("cgpt_new_1", "New Chat", "chatgpt")
+        for c in self._convs:
+            if c.title == self._active:
+                return c
+        return None
+
     def get_active_conversation_title(self, app_name: str) -> str:
         return self._active
 
