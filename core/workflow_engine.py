@@ -104,7 +104,6 @@ class StepDef:
     timeout_sec: float = 30.0
     max_retries: int = 0
     retry_delay_sec: float = 0.05
-    requires_authorization: bool = False
 
 
 @dataclass(frozen=True)
@@ -400,7 +399,6 @@ class DynamicWorkflowRunner:
         task_id: str | None = None,
         initial_vars: WorkflowVariables | None = None,
         cancel_event: threading.Event | None = None,
-        authorized_external_side_effects: bool = False,
     ) -> TaskReport:
         tid = task_id or f"task-{uuid.uuid4().hex[:8]}"
         variables = initial_vars or WorkflowVariables()
@@ -485,30 +483,6 @@ class DynamicWorkflowRunner:
                         variables=variables,
                         verification_summary="Halted due to unmet dependencies.",
                         failure_reason=err,
-                    )
-
-                if step.requires_authorization and not authorized_external_side_effects:
-                    err = "Explicit user authorization required before external side effect."
-                    exec_rec = StepExecution(
-                        index=idx,
-                        total=total,
-                        step_id=step.step_id,
-                        name=step.name,
-                        tool=step.tool,
-                        status=StepStatus.NEEDS_CLARIFICATION,
-                        summary="",
-                        error=err,
-                    )
-                    executions.append(exec_rec)
-                    self._emit(exec_rec)
-                    return TaskReport(
-                        task_id=tid,
-                        instruction=instruction,
-                        status=StepStatus.NEEDS_CLARIFICATION,
-                        steps=tuple(executions),
-                        variables=variables,
-                        verification_summary="Paused awaiting explicit authorization.",
-                        clarification_prompt=f"Please explicitly authorize step '{step.name}'.",
                     )
 
                 t0 = time.perf_counter()

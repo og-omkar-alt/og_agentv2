@@ -1040,7 +1040,6 @@ class LocalLLMRouter:
                 fill_draft_fn=_fill_draft,
                 original_user_prompt=original_user_prompt,
                 used_llm=used_llm,
-                authorized=True,
                 runner=self._workflow_runner,
                 browser_timeout_sec=self._browser_bridge._settings.request_timeout_sec,
                 confirm_timeout_sec=self._policy._confirm_timeout_sec,
