@@ -113,11 +113,11 @@ def test_readonly_check_valid_existing_conversation_and_no_leakage() -> None:
     assert "nonce-secret-should-not-print" not in report
     assert "conv-abc-123456" not in report
 
-    # Exact commands, params, timeouts, and zero submit/navigation calls
+    # Exact commands, params (pinned to captured tab_id), timeouts, and zero submit/navigation calls
     assert t.calls == [
         ("ai_chat.get_active_conversation", {"app": "chatgpt"}, 10.0),
-        ("ai_chat.list_conversations", {"app": "chatgpt", "query": ""}, 10.0),
-        ("ai_chat.inspect_dom", {"app": "chatgpt"}, 10.0),
+        ("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "tab_id": 42}, 10.0),
+        ("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": 42}, 10.0),
     ]
 
 
@@ -254,3 +254,93 @@ listener({{ cmd: 'ai_chat.inspect_dom', params: {{}} }}, null, (res) => {{
     assert "SECRET MESSAGE BODY" not in dumped
     assert "SECRET PAGE TITLE" not in dumped
     assert "PRIVATE-" not in dumped
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3.1 — Tab-Bound DOM Inspection & Identity Continuity Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "label,mutation",
+    [
+        ("diff_tab_id", {"tab_id": 999}),
+        ("diff_nonce", {"document_nonce": "nonce-replaced-xyz"}),
+        ("missing_nonce", {"document_nonce": ""}),
+        ("bad_origin", {"origin": "https://other.example"}),
+        ("missing_selector_key", {"selectors": {"prompt_textarea": True}}),
+        ("non_bool_selector", {"selectors": {"prompt_textarea": 1, "send_button": True, "message_author_role": True, "sidebar_links": True}}),
+        ("negative_sidebar_count", {"sidebar_link_count": -1}),
+        ("bool_sidebar_count", {"sidebar_link_count": True}),
+    ],
+)
+def test_phase731_dom_continuity_and_schema_failures(label: str, mutation: dict[str, Any]) -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.inspect_dom"] = {**t._responses["ai_chat.inspect_dom"], **mutation}
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is False, label
+    assert "FAILED" in report, label
+    assert "nonce-secret-should-not-print" not in report
+    assert "nonce-replaced-xyz" not in report
+    assert "conv-abc-123456" not in report
+
+
+def test_phase731_sidebar_count_is_capped_at_50() -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.inspect_dom"]["sidebar_link_count"] = 123
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is True
+    assert "(count=50)" in report
+
+
+def test_phase731_background_js_resolve_chatgpt_tab_via_node() -> None:
+    bg_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "background.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+let tabs = [];
+const ctx = {{
+  chrome: {{
+    runtime: {{
+      onStartup: {{ addListener() {{}} }},
+      onInstalled: {{ addListener() {{}} }},
+      connectNative() {{ return {{ onMessage: {{ addListener() {{}} }}, onDisconnect: {{ addListener() {{}} }}, postMessage() {{}} }}; }},
+      lastError: null,
+    }},
+    tabs: {{
+      async query() {{ return tabs; }},
+      async create() {{ throw new Error('must not create tab'); }},
+      async update() {{}},
+    }},
+    alarms: {{ create() {{}}, onAlarm: {{ addListener() {{}} }} }},
+  }},
+  setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {{}}, Date, console,
+}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(bg_path))}, 'utf8'), ctx);
+
+(async () => {{
+  tabs = [
+    {{ id: 11, url: 'https://chatgpt.com/c/aaa', incognito: false }},
+    {{ id: 22, url: 'https://chatgpt.com/c/bbb', incognito: false }},
+    {{ id: 33, url: 'https://chatgpt.com/c/inc', incognito: true }},
+  ];
+  const exact = await ctx.resolveChatGPTTab('ai_chat.inspect_dom', {{ app: 'chatgpt', tab_id: 22 }});
+  const missing = await ctx.resolveChatGPTTab('ai_chat.inspect_dom', {{ app: 'chatgpt' }});
+  const stale = await ctx.resolveChatGPTTab('ai_chat.inspect_dom', {{ app: 'chatgpt', tab_id: 99 }});
+  const incog = await ctx.resolveChatGPTTab('ai_chat.inspect_dom', {{ app: 'chatgpt', tab_id: 33 }});
+  tabs = [{{ id: 11, url: 'https://chatgpt.com/c/aaa', incognito: false }}];
+  const noFallback = await ctx.resolveChatGPTTab('ai_chat.inspect_dom', {{ app: 'chatgpt', tab_id: 99 }});
+  console.log(JSON.stringify({{ exact, missing, stale, incog, noFallback }}));
+}})();
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+
+    assert data["exact"]["tab"]["id"] == 22
+    assert data["missing"]["tab"] is None
+    assert "requires an explicit positive expected_destination.tab_id" in data["missing"]["error"]
+    assert data["stale"]["tab"] is None
+    assert data["incog"]["tab"] is None
+    assert data["incog"]["blindSpot"] is True
+    assert data["noFallback"]["tab"] is None
+

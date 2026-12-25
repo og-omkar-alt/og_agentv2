@@ -686,7 +686,8 @@ class BrowserBridgeSkill:
 
         origin = str(ident.get("origin") or "").strip()
         tab_id = ident.get("tab_id")
-        nonce_present = bool(str(ident.get("document_nonce") or "").strip())
+        doc_nonce = str(ident.get("document_nonce") or "").strip()
+        nonce_present = bool(doc_nonce)
         is_blank = bool(ident.get("is_blank_new_chat", False))
         cid_present = bool(str(ident.get("conversation_id") or "").strip())
         origin_ok = origin == "https://chatgpt.com"
@@ -705,8 +706,8 @@ class BrowserBridgeSkill:
             lines.append("Status: FAILED — Incomplete or invalid ChatGPT destination identity.")
             return False, "\n".join(lines)
 
-        # B. Conversation listing count only (no titles or contents)
-        listed, err_b = _safe_send("ai_chat.list_conversations", {"app": "chatgpt", "query": ""})
+        # B. Conversation listing count only (no titles or contents), pinned to captured tab_id
+        listed, err_b = _safe_send("ai_chat.list_conversations", {"app": "chatgpt", "query": "", "tab_id": tab_id})
         if listed is None:
             lines.append(f"Conversation listing: FAILED — {err_b}")
             return False, "\n".join(lines)
@@ -716,26 +717,37 @@ class BrowserBridgeSkill:
             return False, "\n".join(lines)
         lines.append(f"Conversation listing count: {len(convs)}")
 
-        # C. Read-only DOM selector availability (no text extracted)
-        dom, err_c = _safe_send("ai_chat.inspect_dom", {"app": "chatgpt"})
+        # C. Read-only DOM selector availability (no text extracted), pinned to captured tab_id
+        dom, err_c = _safe_send("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": tab_id})
         if dom is None:
             lines.append(f"DOM inspection: FAILED — {err_c}")
             return False, "\n".join(lines)
         if str(dom.get("origin") or "").strip() != "https://chatgpt.com":
             lines.append("DOM inspection: FAILED — Origin mismatch.")
             return False, "\n".join(lines)
+        dom_tab_id = dom.get("tab_id")
+        if not (isinstance(dom_tab_id, int) and not isinstance(dom_tab_id, bool) and dom_tab_id == tab_id):
+            lines.append("DOM inspection: FAILED — Tab ID mismatch during inspection.")
+            return False, "\n".join(lines)
+        dom_nonce = str(dom.get("document_nonce") or "").strip()
+        if not dom_nonce or dom_nonce != doc_nonce:
+            lines.append("DOM inspection: FAILED — Document nonce missing or changed during inspection.")
+            return False, "\n".join(lines)
         selectors = dom.get("selectors")
-        if not isinstance(selectors, dict):
-            lines.append("DOM inspection: FAILED — Missing selectors report.")
+        required_keys = ("prompt_textarea", "send_button", "message_author_role", "sidebar_links")
+        if not isinstance(selectors, dict) or not all(k in selectors and type(selectors[k]) is bool for k in required_keys):
+            lines.append("DOM inspection: FAILED — Invalid or incomplete selector availability flags.")
             return False, "\n".join(lines)
         sidebar_count = dom.get("sidebar_link_count")
-        bounded_count = sidebar_count if isinstance(sidebar_count, int) and not isinstance(sidebar_count, bool) and sidebar_count >= 0 else 0
+        if not (isinstance(sidebar_count, int) and not isinstance(sidebar_count, bool) and sidebar_count >= 0):
+            lines.append("DOM inspection: FAILED — Invalid sidebar link count.")
+            return False, "\n".join(lines)
         lines.extend([
             "DOM selectors:",
-            f"  #prompt-textarea: {bool(selectors.get('prompt_textarea'))}",
-            f"  button[data-testid=\"send-button\"]: {bool(selectors.get('send_button'))}",
-            f"  [data-message-author-role]: {bool(selectors.get('message_author_role'))}",
-            f"  nav a[href*=\"/c/\"]: {bool(selectors.get('sidebar_links'))} (count={min(bounded_count, 50)})",
+            f"  #prompt-textarea: {selectors['prompt_textarea']}",
+            f"  button[data-testid=\"send-button\"]: {selectors['send_button']}",
+            f"  [data-message-author-role]: {selectors['message_author_role']}",
+            f"  nav a[href*=\"/c/\"]: {selectors['sidebar_links']} (count={min(sidebar_count, 50)})",
             "Status: OK (read-only verification passed; zero prompts submitted)",
         ])
         return True, "\n".join(lines)
