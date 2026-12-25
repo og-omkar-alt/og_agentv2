@@ -790,7 +790,7 @@ class BoundaryGateway:
                                                         if not isinstance(raw_sub, SubmissionResult):
                                                             ok_sub = False
                                                             err_detail = "Outcome uncertain: backend submit_prompt did not return a structured SubmissionResult."
-                                                        elif not raw_sub.ok:
+                                                        elif raw_sub.ok is not True:
                                                             ok_sub = False
                                                             err_detail = raw_sub.error or "Outcome uncertain: submission did not confirm."
                                                         elif raw_sub.destination is None:

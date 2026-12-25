@@ -752,6 +752,9 @@ def test_phase62_bare_true_and_missing_or_invalid_destination_are_uncertain(tmp_
 
     for label, ret_val in [
         ("bare_true", True),
+        ("ok_int_1", SubmissionResult(ok=1, destination=ref)),  # type: ignore[arg-type]
+        ("ok_str_yes", SubmissionResult(ok="yes", destination=ref)),  # type: ignore[arg-type]
+        ("ok_false", SubmissionResult(ok=False, destination=ref)),
         ("dest_none", SubmissionResult(ok=True, destination=None)),
         ("dest_blank", SubmissionResult(ok=True, destination=_make_blank_ref(tab_id=101, nonce="nonce-old-1"))),
         ("dest_wrong_cid", SubmissionResult(ok=True, destination=_make_existing_ref(cid="conv-other-999", tab_id=101, nonce="nonce-old-1"))),
@@ -903,3 +906,50 @@ function makeEnv(initialPath, assistantText) {{
     assert data["badNonceWait"]["ok"] is False
     assert data["badNonceWait"]["response_text"] == ""
     assert "SECRET-BLANK-WILDCARD" not in json.dumps(data)
+
+
+def test_phase63_valid_structured_submission_result_succeeds(tmp_path: Path) -> None:
+    """Invariant: exact SubmissionResult(ok=True, destination=valid_ref) succeeds and returns destination."""
+    from skills.ai_chat_bridge import SubmissionResult
+
+    ref = _make_existing_ref()
+
+    class _ValidAI:
+        def open_app(self, app_name: str) -> bool:
+            return True
+        def start_new_chat(self, app_name: str) -> bool:
+            return True
+        def list_conversations(self, app_name: str, query: str):
+            return [ref]
+        def open_conversation(self, app_name: str, r: ConversationRef) -> bool:
+            return True
+        def get_active_conversation(self, app_name: str):
+            return ref
+        def get_active_conversation_title(self, app_name: str) -> str:
+            return ref.title
+        def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None):
+            return SubmissionResult(ok=True, destination=ref)
+        def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None):
+            raise AssertionError("not used")
+        def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
+            return True
+
+    audit = AuditStore(tmp_path / "audit.db")
+    policy_cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    privacy = PrivacyGuard(policy_cfg, context_provider=lambda: ForegroundContext("chrome.exe", "ChatGPT"))
+    policy = PolicyEngine(policy_cfg, audit, privacy, confirm_callback=lambda *_: _approve_outcome())
+    gw = BoundaryGateway(tmp_path, audit, policy=policy, ai_chat_backend=_ValidAI(), memory_path=tmp_path / "m.json")
+    bid = gw.execute(
+        {"operation": "ai_chat.open_conversation", "params": {"app": "chatgpt", "conversation_id": ref.conversation_id, "title": "Existing"}},
+        used_llm=False,
+    )["results"]["binding_id"]
+    res = gw.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Hello"}},
+        used_llm=False,
+    )
+    assert res["ok"] is True
+    assert res["results"]["dispatch_status"] == "COMPLETED"
+    assert res["results"]["destination"]["conversation_id"] == ref.conversation_id
+    assert res["results"]["destination"]["tab_id"] == ref.tab_id
+    assert res["results"]["destination"]["document_nonce"] == ref.document_nonce
+    assert res["results"]["destination"]["is_blank_new_chat"] is False
