@@ -264,7 +264,15 @@ class _MockAIChatBackend:
     def get_active_conversation(self, app_name: str) -> ConversationRef | None:
         if app_name == "chatgpt":
             cid = getattr(self, "_active_chatgpt_id", "cgpt_old_0")
-            return ConversationRef(cid, "New Chat", "chatgpt")
+            return ConversationRef(
+                cid,
+                "New Chat",
+                "chatgpt",
+                origin="https://chatgpt.com",
+                tab_id=77,
+                document_nonce=f"nonce-{cid}",
+                is_blank_new_chat=False,
+            )
         for c in self._convs:
             if c.title == self._active:
                 return c
@@ -273,14 +281,14 @@ class _MockAIChatBackend:
     def get_active_conversation_title(self, app_name: str) -> str:
         return self._active
 
-    def submit_prompt(self, app_name: str, text: str) -> bool:
+    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None) -> bool:
         self.submitted.append((app_name, text))
         return True
 
-    def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult:
+    def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None) -> GenerationResult:
         return GenerationResult(completed=True, response_text=self._response_text)
 
-    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool:
+    def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
         return any(app == app_name and text_excerpt in txt for app, txt in self.submitted)
 
 

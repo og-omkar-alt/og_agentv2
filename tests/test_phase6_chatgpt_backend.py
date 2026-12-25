@@ -452,3 +452,287 @@ Promise.all([runCase('missing_composer'), runCase('swap_before_send')]).then((re
     assert by_mode["swap_before_send"]["sendClicks"] == 0
     assert by_mode["swap_before_send"]["res"]["not_dispatched"] is True
     assert "Aborted before Send" in by_mode["swap_before_send"]["res"]["error"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 6.1 — Destination Isolation & Gateway Contract Hardening Tests
+# ---------------------------------------------------------------------------
+
+def _make_blank_ref(tab_id: int = 101, nonce: str = "nonce-blank-1", origin: str = CHATGPT_ORIGIN) -> ConversationRef:
+    return ConversationRef(
+        conversation_id="",
+        title="New chat",
+        app="chatgpt",
+        origin=origin,
+        tab_id=tab_id,
+        document_nonce=nonce,
+        is_blank_new_chat=True,
+    )
+
+
+def _make_existing_ref(cid: str = "conv-existing-1", tab_id: int = 101, nonce: str = "nonce-old-1", origin: str = CHATGPT_ORIGIN) -> ConversationRef:
+    return ConversationRef(
+        conversation_id=cid,
+        title="Existing",
+        app="chatgpt",
+        origin=origin,
+        tab_id=tab_id,
+        document_nonce=nonce,
+        is_blank_new_chat=False,
+    )
+
+
+@pytest.mark.parametrize("mode", ["legacy_none", "missing_dest", "missing_cancel"])
+def test_phase61_submit_prompt_rejects_incomplete_backend_signature(tmp_path: Path, mode: str) -> None:
+    """Invariant: BoundaryGateway refuses to invoke submit_prompt lacking expected_destination or cancel_event."""
+    called = {"count": 0}
+    ref = _make_existing_ref()
+
+    class _Base:
+        def open_app(self, app_name: str) -> bool:
+            return True
+        def start_new_chat(self, app_name: str) -> bool:
+            return True
+        def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]:
+            return [ref]
+        def open_conversation(self, app_name: str, r: ConversationRef) -> bool:
+            return True
+        def get_active_conversation(self, app_name: str) -> ConversationRef | None:
+            return ref
+        def get_active_conversation_title(self, app_name: str) -> str:
+            return ref.title
+        def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None):
+            raise NotImplementedError
+        def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
+            return False
+
+    if mode == "legacy_none":
+        class _Bad(_Base):
+            def submit_prompt(self, app_name: str, text: str) -> bool:
+                called["count"] += 1
+                return True
+    elif mode == "missing_dest":
+        class _Bad(_Base):
+            def submit_prompt(self, app_name: str, text: str, *, cancel_event=None) -> bool:
+                called["count"] += 1
+                return True
+    else:
+        class _Bad(_Base):
+            def submit_prompt(self, app_name: str, text: str, *, expected_destination=None) -> bool:
+                called["count"] += 1
+                return True
+
+    audit = AuditStore(tmp_path / "audit.db")
+    policy_cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    privacy = PrivacyGuard(policy_cfg, context_provider=lambda: ForegroundContext("chrome.exe", "ChatGPT"))
+    policy = PolicyEngine(policy_cfg, audit, privacy, confirm_callback=lambda *_: _approve_outcome())
+    gw = BoundaryGateway(tmp_path, audit, policy=policy, ai_chat_backend=_Bad(), memory_path=tmp_path / "m.json")
+    open_res = gw.execute(
+        {"operation": "ai_chat.open_conversation", "params": {"app": "chatgpt", "conversation_id": ref.conversation_id, "title": "Existing"}},
+        used_llm=False,
+    )
+    assert open_res["ok"] is True
+    bid = open_res["results"]["binding_id"]
+    res = gw.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Test"}},
+        used_llm=False,
+    )
+    assert res["ok"] is False
+    assert res["decision"] == "DENY_POLICY"
+    assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+    assert called["count"] == 0
+
+
+def test_phase61_uninspectable_submit_signature_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Invariant: uninspectable submit_prompt signature fails closed with zero calls."""
+    import inspect as _inspect
+
+    transport = FakeChatGPTTransport()
+    gw, _backend, _audit = _make_gateway(tmp_path, transport)
+    bid = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}}, used_llm=False)["results"]["binding_id"]
+
+    real_sig = _inspect.signature
+    def _boom(obj):
+        if getattr(obj, "__name__", "") == "submit_prompt":
+            raise ValueError("signature unavailable")
+        return real_sig(obj)
+
+    monkeypatch.setattr("core.boundary_gateway.inspect.signature", _boom)
+    res = gw.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Test"}},
+        used_llm=False,
+    )
+    assert res["ok"] is False
+    assert res["decision"] == "DENY_POLICY"
+    assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+    assert not any(c == "ai_chat.submit_prompt" for c, _ in transport.sent)
+
+
+def test_phase61_chatgpt_requires_complete_browser_identity() -> None:
+    """Invariant: incomplete ChatGPT ConversationRef is rejected even when conversation_id is non-empty."""
+    assert BoundaryGateway._is_valid_ai_ref(_make_existing_ref(), "chatgpt") is True
+    assert BoundaryGateway._is_valid_ai_ref(_make_blank_ref(), "chatgpt") is True
+    assert BoundaryGateway._is_valid_ai_ref(ConversationRef("conv-1", "T", "chatgpt"), "chatgpt") is False
+    assert BoundaryGateway._is_valid_ai_ref(_make_existing_ref(origin="https://evil.example"), "chatgpt") is False
+    assert BoundaryGateway._is_valid_ai_ref(_make_existing_ref(tab_id=0), "chatgpt") is False
+    assert BoundaryGateway._is_valid_ai_ref(_make_existing_ref(nonce=""), "chatgpt") is False
+
+
+def test_phase61_blank_transition_validation(tmp_path: Path) -> None:
+    """Invariant: blank baseline accepts same/new verified blank in same tab, rejects existing/wrong-tab."""
+    prev_blank = _make_blank_ref(tab_id=101, nonce="nonce-b1")
+    same_blank = _make_blank_ref(tab_id=101, nonce="nonce-b1")
+    new_doc_blank = _make_blank_ref(tab_id=101, nonce="nonce-b2")
+    existing = _make_existing_ref(cid="conv-switched-999", tab_id=101, nonce="nonce-b1")
+    other_tab_blank = _make_blank_ref(tab_id=202, nonce="nonce-b2")
+
+    assert BoundaryGateway._is_new_ai_transition(prev_blank, same_blank, "chatgpt") is True
+    assert BoundaryGateway._is_new_ai_transition(prev_blank, new_doc_blank, "chatgpt") is True
+    assert BoundaryGateway._is_new_ai_transition(prev_blank, existing, "chatgpt") is False
+    assert BoundaryGateway._is_new_ai_transition(prev_blank, other_tab_blank, "chatgpt") is False
+
+    # End-to-end via BoundaryGateway: blank -> existing must NOT mint a binding
+    transport = FakeChatGPTTransport()
+    transport.active_state = {
+        "ok": True, "app": "chatgpt", "origin": CHATGPT_ORIGIN,
+        "tab_id": 101, "document_nonce": "nonce-b1",
+        "conversation_id": "", "is_blank_new_chat": True, "title": "New chat",
+    }
+    transport.next_active_after_new = {
+        "ok": True, "app": "chatgpt", "origin": CHATGPT_ORIGIN,
+        "tab_id": 101, "document_nonce": "nonce-b1",
+        "conversation_id": "conv-hijack-123", "is_blank_new_chat": False, "title": "Old",
+    }
+    gw, _backend, _audit = _make_gateway(tmp_path, transport)
+    res = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}}, used_llm=False)
+    assert res["ok"] is False
+    assert gw._bound_ai_convs == {}
+
+
+def test_phase61_post_submit_destination_propagation_and_readback_binding(tmp_path: Path) -> None:
+    """Invariant: submit returns post-submit destination identity; readback requires explicit destination."""
+    transport = FakeChatGPTTransport()
+    # Simulate ChatGPT assigning a conversation_id after the first message in the same document.
+    transport.submit_response = {
+        "ok": True,
+        "submitted": True,
+        "verified": True,
+        "origin": CHATGPT_ORIGIN,
+        "tab_id": 101,
+        "document_nonce": "nonce-new-002",
+        "conversation_id": "conv-assigned-777",
+        "is_blank_new_chat": False,
+        "title": "TCP Chat",
+    }
+    gw, backend, _audit = _make_gateway(tmp_path, transport)
+    bid = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}}, used_llm=False)["results"]["binding_id"]
+    sub_res = gw.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Explain TCP."}},
+        used_llm=False,
+    )
+    assert sub_res["ok"] is True
+    dest = sub_res["results"]["destination"]
+    assert dest["conversation_id"] == "conv-assigned-777"
+    assert dest["tab_id"] == 101
+    assert dest["document_nonce"] == "nonce-new-002"
+    assert dest["is_blank_new_chat"] is False
+
+    # Missing expected_destination MUST fail closed on both readback methods.
+    with pytest.raises(ValueError, match="expected_destination"):
+        backend.wait_for_completion("chatgpt", timeout_sec=5.0)
+    with pytest.raises(ValueError, match="expected_destination"):
+        backend.verify_message_present("chatgpt", "Explain TCP")
+
+    dest_ref = ConversationRef(**dest)
+    gen = backend.wait_for_completion("chatgpt", timeout_sec=5.0, expected_destination=dest_ref)
+    assert gen.completed is True
+    assert backend.verify_message_present("chatgpt", "Explain TCP", expected_destination=dest_ref) is True
+
+    # Confirm exact expected_destination was transmitted for both readback commands.
+    wait_calls = [p for c, p in transport.sent if c == "ai_chat.wait_for_completion"]
+    verify_calls = [p for c, p in transport.sent if c == "ai_chat.verify_message_present"]
+    assert wait_calls[-1]["expected_destination"]["conversation_id"] == "conv-assigned-777"
+    assert wait_calls[-1]["expected_destination"]["tab_id"] == 101
+    assert verify_calls[-1]["expected_destination"]["document_nonce"] == "nonce-new-002"
+
+
+def test_phase61_background_js_requires_explicit_tab_for_bound_commands() -> None:
+    """Invariant: MV3 service worker never falls back to another tab for bound readback/submit commands."""
+    bg_js = (PROJECT_ROOT / "extensions" / "browser_bridge" / "background.js").read_text(encoding="utf-8")
+    assert "CHATGPT_BOUND_COMMANDS" in bg_js
+    assert '"ai_chat.submit_prompt"' in bg_js
+    assert '"ai_chat.wait_for_completion"' in bg_js
+    assert '"ai_chat.verify_message_present"' in bg_js
+    assert "requires an explicit positive expected_destination.tab_id" in bg_js
+
+
+def test_phase61_content_js_readback_isolation_and_no_leakage_via_node() -> None:
+    """Invariant: wait_for_completion & verify_message_present abort with zero text leakage on mismatch."""
+    script_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "chatgpt_content.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+
+function makeEnv(initialPath, assistantText, onPoll) {{
+  let listener = null;
+  let pathname = initialPath;
+  let polls = 0;
+  const ctx = {{
+    window: {{
+      location: {{ origin: 'https://chatgpt.com', get pathname() {{ return pathname; }} }},
+      getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+      HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
+    }},
+    document: {{
+      title: 'ChatGPT',
+      querySelector() {{ return null; }},
+      querySelectorAll(sel) {{
+        if (sel.includes('assistant') || sel === '[data-message-author-role]') {{
+          if (onPoll) {{
+            polls += 1;
+            const next = onPoll(polls);
+            if (next) pathname = next;
+          }}
+          return [{{ innerText: assistantText }}];
+        }}
+        return [];
+      }},
+    }},
+    Event: function Event(t) {{ this.type = t; }},
+    InputEvent: function InputEvent(t) {{ this.type = t; }},
+    crypto: require('crypto').webcrypto,
+    chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+    setTimeout, clearTimeout, Date, console,
+  }};
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+  return (cmd, params) => new Promise((resolve) => listener({{ cmd, params }}, null, resolve));
+}}
+
+(async () => {{
+  const send1 = makeEnv('/c/convA123456', 'SECRET-FROM-TAB-A');
+  const ident1 = await send1('ai_chat.get_active_conversation', {{}});
+  const missingDest = await send1('ai_chat.wait_for_completion', {{ timeout_sec: 1 }});
+  const wrongVerify = await send1('ai_chat.verify_message_present', {{
+    text_excerpt: 'SECRET',
+    expected_destination: {{ origin: 'https://chatgpt.com', document_nonce: 'wrong-nonce', conversation_id: 'convA123456', is_blank_new_chat: false }},
+  }});
+
+  // Switch conversation during wait_for_completion polling
+  const send2 = makeEnv('/c/convA123456', 'SECRET-LEAK-CHECK', (p) => (p >= 1 ? '/c/convB999999' : null));
+  const ident2 = await send2('ai_chat.get_active_conversation', {{}});
+  const switched = await send2('ai_chat.wait_for_completion', {{ timeout_sec: 2, expected_destination: ident2 }});
+
+  console.log(JSON.stringify({{ missingDest, wrongVerify, switched }}));
+}})();
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+
+    assert data["missingDest"]["ok"] is False
+    assert data["missingDest"]["response_text"] == ""
+    assert data["wrongVerify"]["ok"] is False
+    assert data["wrongVerify"]["present"] is False
+    assert data["switched"]["ok"] is False
+    assert data["switched"]["response_text"] == ""
+    assert "SECRET-LEAK-CHECK" not in json.dumps(data["switched"])

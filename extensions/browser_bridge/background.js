@@ -398,9 +398,25 @@ async function findOrOpenWhatsAppTab(focusTab) {
   return { tab, blindSpot: false };
 }
 
+const CHATGPT_BOUND_COMMANDS = new Set([
+  "ai_chat.submit_prompt",
+  "ai_chat.wait_for_completion",
+  "ai_chat.verify_message_present",
+]);
+
 async function resolveChatGPTTab(cmd, params) {
   const expectedTabId = params?.expected_destination?.tab_id ?? params?.tab_id ?? null;
   const hasExplicitTabId = Number.isInteger(expectedTabId) && expectedTabId > 0;
+  const requiresExplicitTab = CHATGPT_BOUND_COMMANDS.has(cmd);
+
+  if (requiresExplicitTab && !hasExplicitTabId) {
+    return {
+      tab: null,
+      blindSpot: false,
+      error: `Destination-bound command '${cmd}' requires an explicit positive expected_destination.tab_id.`,
+    };
+  }
+
   const tabs = await chrome.tabs.query({ url: `${CHATGPT_URL_PREFIX}*` });
   const nonIncognito = tabs.filter(
     (t) => !t.incognito && typeof t.url === "string" && t.url.startsWith(CHATGPT_URL_PREFIX)
@@ -467,7 +483,14 @@ async function handleChatGPTCommand(id, cmd, params) {
   const resp = await sendToTabWithRetry(tab.id, { cmd, params: safeParams }, 6, 250);
   const out = resp && typeof resp === "object" ? { ...resp } : { ok: false, error: "No response from ChatGPT tab." };
   // Attach authoritative tab_id from Chrome host (never trusted from DOM)
-  if (out.ok && (cmd === "ai_chat.get_active_conversation" || cmd === "ai_chat.start_new_chat" || cmd === "ai_chat.open_conversation" || cmd === "ai_chat.open_app")) {
+  if (
+    out.ok &&
+    (cmd === "ai_chat.get_active_conversation" ||
+      cmd === "ai_chat.start_new_chat" ||
+      cmd === "ai_chat.open_conversation" ||
+      cmd === "ai_chat.open_app" ||
+      cmd === "ai_chat.submit_prompt")
+  ) {
     out.tab_id = tab.id;
     out.origin = CHATGPT_ORIGIN;
   }

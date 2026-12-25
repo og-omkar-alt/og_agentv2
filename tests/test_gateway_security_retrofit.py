@@ -69,22 +69,27 @@ class _FakeAIChat:
         self.reads += 1
         if self.return_none_active:
             return None
+        extra = (
+            {"origin": "https://chatgpt.com", "tab_id": 10, "document_nonce": f"nonce-{self.active_id}", "is_blank_new_chat": False}
+            if app_name == "chatgpt"
+            else {}
+        )
         if self.swap_on_read_n and self.reads >= self.swap_on_read_n:
-            return ConversationRef("wrong_id", "Wrong Chat", app_name)
-        return ConversationRef(self.active_id, self.active, app_name)
+            return ConversationRef("wrong_id", "Wrong Chat", app_name, **extra)
+        return ConversationRef(self.active_id, self.active, app_name, **extra)
 
     def get_active_conversation_title(self, app_name: str) -> str:
         ref = self.get_active_conversation(app_name)
         return ref.title if ref is not None else ""
 
-    def submit_prompt(self, app_name: str, text: str) -> bool:
+    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None) -> bool:
         self.submitted.append((app_name, text))
         return True
 
-    def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult:
+    def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None) -> GenerationResult:
         return GenerationResult(True, "Answer body")
 
-    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool:
+    def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
         return True
 
 
@@ -507,11 +512,14 @@ def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_
 
     pol, audit = _policy(approve=True)
 
+    def _cg(cid: str, title: str, nonce: str = "nonce-1") -> ConversationRef:
+        return ConversationRef(cid, title, "chatgpt", origin="https://chatgpt.com", tab_id=10, document_nonce=nonce, is_blank_new_chat=False)
+
     # 1. Genuinely new stable ID produces a binding
     ai_ok = _SequenceAI([
-        ConversationRef("old_1", "Old", "chatgpt"),
-        ConversationRef("new_2", "New", "chatgpt"),
-        ConversationRef("new_2", "New", "chatgpt"),
+        _cg("old_1", "Old"),
+        _cg("new_2", "New", "nonce-2"),
+        _cg("new_2", "New", "nonce-2"),
     ])
     gw_ok = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_ok)
     r_ok = gw_ok.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
@@ -519,7 +527,7 @@ def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_
     assert r_ok["results"]["binding_id"]
 
     # 2. Old ID remaining active never produces a binding
-    ai_stale = _SequenceAI([ConversationRef("old_1", "Old", "chatgpt")])
+    ai_stale = _SequenceAI([_cg("old_1", "Old")])
     gw_stale = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_stale)
     r_stale = gw_stale.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
     assert not r_stale["ok"] and r_stale["decision"] == "ABORTED_TOCTOU"
@@ -527,25 +535,25 @@ def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_
 
     # 3. Initially returns old ID, then transitions to stable new ID -> binds only new ID
     ai_async = _SequenceAI([
-        ConversationRef("old_1", "Old", "chatgpt"),
-        ConversationRef("old_1", "Old", "chatgpt"),
-        ConversationRef("new_async", "New", "chatgpt"),
-        ConversationRef("new_async", "New", "chatgpt"),
+        _cg("old_1", "Old"),
+        _cg("old_1", "Old"),
+        _cg("new_async", "New", "nonce-3"),
+        _cg("new_async", "New", "nonce-3"),
     ])
     gw_async = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_async)
     r_async = gw_async.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
     assert r_async["ok"] and r_async["results"]["conversation"]["conversation_id"] == "new_async"
 
     # 4. Inconsistent/flapping IDs across consecutive reads -> no binding
-    flapping = [ConversationRef(f"id_{i}", "Flap", "chatgpt") for i in range(1, 80)]
-    ai_flap = _SequenceAI([ConversationRef("old_1", "Old", "chatgpt"), *flapping])
+    flapping = [_cg(f"id_{i}", "Flap", f"nonce-f-{i}") for i in range(1, 80)]
+    ai_flap = _SequenceAI([_cg("old_1", "Old"), *flapping])
     gw_flap = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_flap)
     r_flap = gw_flap.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
     assert not r_flap["ok"] and gw_flap._bound_ai_convs == {}
 
     # 5. Provider mismatch -> no binding
     ai_wrong_prov = _SequenceAI([
-        ConversationRef("old_1", "Old", "chatgpt"),
+        _cg("old_1", "Old"),
         ConversationRef("new_x", "New", "gemini"),
     ])
     gw_wrong = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_wrong_prov)
@@ -555,7 +563,7 @@ def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_
     # 6. Cancellation during polling -> CANCELLED, no binding
     cancel = threading.Event()
     ai_cancel = _SequenceAI(
-        [ConversationRef("old_1", "Old", "chatgpt")],
+        [_cg("old_1", "Old")],
         cancel_at_read=(2, cancel),
     )
     gw_cancel = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_cancel)

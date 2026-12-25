@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from skills.ai_chat_bridge import ConversationRef, GenerationResult
+from skills.ai_chat_bridge import ConversationRef, GenerationResult, SubmissionResult
 from skills.browser_bridge import BrowserTransport
 
 CHATGPT_ORIGIN = "https://chatgpt.com"
@@ -122,6 +122,24 @@ class BrowserChatGPTBackend:
         ref = self.get_active_conversation(app_name)
         return ref.title if ref is not None else ""
 
+    @staticmethod
+    def _validate_expected_destination(expected_destination: ConversationRef | None) -> ConversationRef:
+        if expected_destination is None:
+            raise ValueError("Operation requires an explicit expected_destination binding.")
+        if expected_destination.app.strip().lower() != "chatgpt":
+            raise ValueError(f"Expected destination provider mismatch: {expected_destination.app!r}")
+        if expected_destination.origin != CHATGPT_ORIGIN:
+            raise ValueError(f"Expected destination origin mismatch: {expected_destination.origin!r}")
+        if not isinstance(expected_destination.tab_id, int) or isinstance(expected_destination.tab_id, bool) or expected_destination.tab_id <= 0:
+            raise ValueError("Expected destination must include a valid Chrome tab_id.")
+        if not expected_destination.document_nonce:
+            raise ValueError("Expected destination must include a document_nonce.")
+        if expected_destination.is_blank_new_chat and expected_destination.conversation_id.strip():
+            raise ValueError("Ambiguous expected destination: both blank-new-chat and conversation_id set.")
+        if not expected_destination.is_blank_new_chat and not expected_destination.conversation_id.strip():
+            raise ValueError("Non-blank expected destination must include a conversation_id.")
+        return expected_destination
+
     def submit_prompt(
         self,
         app_name: str,
@@ -129,41 +147,73 @@ class BrowserChatGPTBackend:
         *,
         expected_destination: ConversationRef | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> bool:
+    ) -> SubmissionResult:
         self._require_chatgpt(app_name)
-        if expected_destination is None:
-            raise ValueError("submit_prompt requires an explicit expected_destination binding.")
-        if expected_destination.origin != CHATGPT_ORIGIN:
-            raise ValueError(f"Expected destination origin mismatch: {expected_destination.origin!r}")
-        if not isinstance(expected_destination.tab_id, int) or expected_destination.tab_id <= 0:
-            raise ValueError("Expected destination must include a valid Chrome tab_id.")
-        if not expected_destination.document_nonce:
-            raise ValueError("Expected destination must include a document_nonce.")
+        dest = self._validate_expected_destination(expected_destination)
         if not text.strip():
-            return False
+            return SubmissionResult(ok=False, destination=None, error="Prompt text cannot be empty.")
         resp = self._send(
             "ai_chat.submit_prompt",
             {
                 "app": "chatgpt",
                 "text": text,
-                "expected_destination": expected_destination.to_expected_destination(),
+                "expected_destination": dest.to_expected_destination(),
             },
             cancel_event=cancel_event,
         )
-        return bool(resp.get("ok") and resp.get("submitted") and resp.get("verified"))
+        if not (resp.get("ok") and resp.get("submitted") and resp.get("verified")):
+            return SubmissionResult(
+                ok=False,
+                destination=None,
+                error=str(resp.get("error") or "Submission was not verified."),
+            )
+        post_ref = self._parse_conversation_ref(
+            {
+                "ok": True,
+                "origin": resp.get("origin", dest.origin),
+                "tab_id": resp.get("tab_id", dest.tab_id),
+                "document_nonce": resp.get("document_nonce", dest.document_nonce),
+                "conversation_id": resp.get("conversation_id", ""),
+                "is_blank_new_chat": resp.get("is_blank_new_chat", False),
+                "title": resp.get("title", dest.title),
+            }
+        )
+        if (
+            post_ref is None
+            or post_ref.origin != dest.origin
+            or post_ref.tab_id != dest.tab_id
+            or post_ref.document_nonce != dest.document_nonce
+        ):
+            return SubmissionResult(
+                ok=False,
+                destination=None,
+                error="Post-submission destination identity mismatch or incomplete.",
+            )
+        return SubmissionResult(ok=True, destination=post_ref, error="")
 
-    def wait_for_completion(self, app_name: str, timeout_sec: float = 25.0) -> GenerationResult:
+    def wait_for_completion(
+        self,
+        app_name: str,
+        timeout_sec: float = 25.0,
+        *,
+        expected_destination: ConversationRef | None = None,
+    ) -> GenerationResult:
         self._require_chatgpt(app_name)
+        dest = self._validate_expected_destination(expected_destination)
         bounded = max(1.0, min(float(timeout_sec), 25.0))
         resp = self._send(
             "ai_chat.wait_for_completion",
-            {"app": "chatgpt", "timeout_sec": bounded},
+            {
+                "app": "chatgpt",
+                "timeout_sec": bounded,
+                "expected_destination": dest.to_expected_destination(),
+            },
             timeout_sec=bounded + 5.0,
         )
         if not resp.get("ok") or not resp.get("completed"):
             return GenerationResult(
                 completed=False,
-                response_text=str(resp.get("response_text") or ""),
+                response_text="",
                 error=str(resp.get("error") or "ChatGPT generation did not complete."),
             )
         return GenerationResult(
@@ -172,10 +222,24 @@ class BrowserChatGPTBackend:
             error="",
         )
 
-    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool:
+    def verify_message_present(
+        self,
+        app_name: str,
+        text_excerpt: str,
+        *,
+        expected_destination: ConversationRef | None = None,
+    ) -> bool:
         self._require_chatgpt(app_name)
+        dest = self._validate_expected_destination(expected_destination)
         excerpt = str(text_excerpt or "").strip()
         if not excerpt:
             return False
-        resp = self._send("ai_chat.verify_message_present", {"app": "chatgpt", "text_excerpt": excerpt})
+        resp = self._send(
+            "ai_chat.verify_message_present",
+            {
+                "app": "chatgpt",
+                "text_excerpt": excerpt,
+                "expected_destination": dest.to_expected_destination(),
+            },
+        )
         return bool(resp.get("ok") and resp.get("present"))

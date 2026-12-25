@@ -51,6 +51,16 @@ class GenerationResult:
     error: str = ""
 
 
+@dataclass(frozen=True)
+class SubmissionResult:
+    ok: bool
+    destination: ConversationRef | None = None
+    error: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
 class AIChatBackend(Protocol):
     def open_app(self, app_name: str) -> bool: ...
     def start_new_chat(self, app_name: str) -> bool: ...
@@ -58,9 +68,28 @@ class AIChatBackend(Protocol):
     def open_conversation(self, app_name: str, ref: ConversationRef) -> bool: ...
     def get_active_conversation(self, app_name: str) -> ConversationRef | None: ...
     def get_active_conversation_title(self, app_name: str) -> str: ...
-    def submit_prompt(self, app_name: str, text: str) -> bool: ...
-    def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult: ...
-    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool: ...
+    def submit_prompt(
+        self,
+        app_name: str,
+        text: str,
+        *,
+        expected_destination: ConversationRef | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> bool | SubmissionResult: ...
+    def wait_for_completion(
+        self,
+        app_name: str,
+        timeout_sec: float,
+        *,
+        expected_destination: ConversationRef | None = None,
+    ) -> GenerationResult: ...
+    def verify_message_present(
+        self,
+        app_name: str,
+        text_excerpt: str,
+        *,
+        expected_destination: ConversationRef | None = None,
+    ) -> bool: ...
 
 
 def build_chatgpt_to_gemini_steps(
@@ -127,14 +156,36 @@ def build_chatgpt_to_gemini_steps(
             cancel_event=cancel,
         )
         ok = bool(gw_res.get("ok"))
-        msg = gw_res.get("results", {}).get("message", "") if isinstance(gw_res.get("results"), dict) else str(gw_res.get("results"))
+        res_dict = gw_res.get("results", {}) if isinstance(gw_res.get("results"), dict) else {}
+        msg = str(res_dict.get("message") or "")
+        dest_data = res_dict.get("destination")
+        outputs = {"chatgpt_destination": dict(dest_data)} if ok and isinstance(dest_data, dict) else {}
         return StepOutcome(ok=ok, summary="Prompt submitted to ChatGPT" if ok else "", verified=ok,
+                           outputs=outputs,
                            error="" if ok else (msg or "Failed to submit prompt to ChatGPT."), recoverable=False)
 
-    def _wait_chatgpt(_v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
+    def _wait_chatgpt(v: WorkflowVariables, cancel: threading.Event) -> StepOutcome:
         if cancel.is_set():
             return StepOutcome(ok=False, summary="", error="Cancelled before reading ChatGPT response.")
-        res = backend.wait_for_completion("chatgpt", timeout_sec=generation_timeout_sec)
+        dest_raw = v.extras.get("chatgpt_destination")
+        expected_dest = (
+            ConversationRef(
+                conversation_id=str(dest_raw.get("conversation_id") or ""),
+                title=str(dest_raw.get("title") or ""),
+                app=str(dest_raw.get("app") or "chatgpt"),
+                origin=str(dest_raw.get("origin") or ""),
+                tab_id=dest_raw.get("tab_id"),
+                document_nonce=str(dest_raw.get("document_nonce") or ""),
+                is_blank_new_chat=bool(dest_raw.get("is_blank_new_chat", False)),
+            )
+            if isinstance(dest_raw, dict)
+            else None
+        )
+        res = backend.wait_for_completion(
+            "chatgpt",
+            timeout_sec=generation_timeout_sec,
+            expected_destination=expected_dest,
+        )
         if not res.completed:
             return StepOutcome(ok=False, summary="", error=res.error or "ChatGPT generation did not complete.",
                                recoverable=True)

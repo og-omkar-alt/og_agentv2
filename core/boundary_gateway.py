@@ -210,11 +210,22 @@ class BoundaryGateway:
             return False
         cid = str(getattr(ref, "conversation_id", "")).strip()
         is_blank = bool(getattr(ref, "is_blank_new_chat", False))
+        origin = str(getattr(ref, "origin", "")).strip()
+        tab_id = getattr(ref, "tab_id", None)
+        nonce = str(getattr(ref, "document_nonce", "")).strip()
+        has_full_browser_id = (
+            bool(origin)
+            and isinstance(tab_id, int)
+            and not isinstance(tab_id, bool)
+            and tab_id > 0
+            and bool(nonce)
+        )
+        if app_name == "chatgpt":
+            if origin != "https://chatgpt.com" or not has_full_browser_id:
+                return False
+            return (not cid) if is_blank else bool(cid)
         if is_blank:
-            origin = str(getattr(ref, "origin", "")).strip()
-            tab_id = getattr(ref, "tab_id", None)
-            nonce = str(getattr(ref, "document_nonce", "")).strip()
-            return (not cid) and bool(origin) and isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0 and bool(nonce)
+            return (not cid) and has_full_browser_id
         return bool(cid)
 
     @classmethod
@@ -267,14 +278,17 @@ class BoundaryGateway:
             return False
         prev_blank = bool(getattr(prev_ref, "is_blank_new_chat", False))
         cand_blank = bool(getattr(cand_ref, "is_blank_new_chat", False))
-        if cand_blank:
-            if not prev_blank:
-                return True
-            return (
-                str(getattr(cand_ref, "document_nonce", "")).strip() != str(getattr(prev_ref, "document_nonce", "")).strip()
-                or getattr(cand_ref, "tab_id", None) != getattr(prev_ref, "tab_id", None)
-            )
         if prev_blank:
+            # Blank baseline must NEVER silently transition to an existing conversation,
+            # nor jump to a different origin or tab. Same verified blank identity (no-op)
+            # or a different verified blank document_nonce in the same tab/origin is allowed.
+            if not cand_blank:
+                return False
+            return (
+                str(getattr(cand_ref, "origin", "")).strip() == str(getattr(prev_ref, "origin", "")).strip()
+                and getattr(cand_ref, "tab_id", None) == getattr(prev_ref, "tab_id", None)
+            )
+        if cand_blank:
             return True
         return str(getattr(cand_ref, "conversation_id", "")).strip() != str(getattr(prev_ref, "conversation_id", "")).strip()
 
@@ -294,8 +308,7 @@ class BoundaryGateway:
         nonce = str(getattr(ref, "document_nonce", "")).strip()
         if nonce:
             out["document_nonce"] = nonce
-        if bool(getattr(ref, "is_blank_new_chat", False)):
-            out["is_blank_new_chat"] = True
+        out["is_blank_new_chat"] = bool(getattr(ref, "is_blank_new_chat", False))
         return out
 
     def _wait_for_new_ai_conversation(
@@ -735,25 +748,75 @@ class BoundaryGateway:
                                             result = {"message": "Cancelled immediately before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
                                             decision, reason, operation_ok = "CANCELLED", result["message"], False
                                         else:
-                                            # Pre-invocation capability check (never retry on TypeError)
+                                            # Mandatory secure backend contract: NEVER invoke legacy submit_prompt(app, text).
                                             submit_fn = self._ai_chat.submit_prompt
-                                            sig_params = inspect.signature(submit_fn).parameters
-                                            submit_kwargs: dict[str, Any] = {}
-                                            if "expected_destination" in sig_params:
-                                                submit_kwargs["expected_destination"] = bound_ref
-                                            if "cancel_event" in sig_params:
-                                                submit_kwargs["cancel_event"] = cancel_event
                                             try:
-                                                ok_sub = bool(submit_fn(app_name, prompt_text, **submit_kwargs))
-                                            except Exception as sub_exc:
-                                                self._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-submit")
-                                                result = {"message": f"Outcome uncertain during submission: {sub_exc}", "dispatch_status": "UNCERTAIN"}
-                                                decision, reason, operation_ok = "UNCERTAIN", result["message"], False
+                                                sig_params = inspect.signature(submit_fn).parameters
+                                            except (TypeError, ValueError) as sig_exc:
+                                                self._audit.update_external_review_state(review_id, "DENY_POLICY", "uninspectable-submit-signature")
+                                                result = {
+                                                    "message": f"Blocked: backend submit_prompt signature could not be verified ({sig_exc}).",
+                                                    "dispatch_status": "NOT_DISPATCHED",
+                                                }
+                                                decision, reason, operation_ok = "DENY_POLICY", result["message"], False
                                             else:
-                                                self._audit.update_external_review_state(review_id, pol.decision.value if ok_sub else "UNCERTAIN", "submitted" if ok_sub else "submit-failed")
-                                                result = {"message": "Prompt submitted." if ok_sub else "Outcome uncertain: submission did not confirm.", "dispatch_status": "COMPLETED" if ok_sub else "UNCERTAIN"}
-                                                decision = pol.decision.value if ok_sub else "UNCERTAIN"
-                                                reason, operation_ok = result["message"], ok_sub
+                                                has_dest = "expected_destination" in sig_params
+                                                has_cancel = "cancel_event" in sig_params
+                                                if not (has_dest and has_cancel):
+                                                    missing = [n for n, ok in (("expected_destination", has_dest), ("cancel_event", has_cancel)) if not ok]
+                                                    self._audit.update_external_review_state(review_id, "DENY_POLICY", "missing-secure-submit-params")
+                                                    result = {
+                                                        "message": f"Blocked: backend submit_prompt missing required parameter(s): {', '.join(missing)}.",
+                                                        "dispatch_status": "NOT_DISPATCHED",
+                                                    }
+                                                    decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                                                else:
+                                                    try:
+                                                        raw_sub = submit_fn(
+                                                            app_name,
+                                                            prompt_text,
+                                                            expected_destination=bound_ref,
+                                                            cancel_event=cancel_event,
+                                                        )
+                                                    except Exception as sub_exc:
+                                                        self._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-submit")
+                                                        result = {"message": f"Outcome uncertain during submission: {sub_exc}", "dispatch_status": "UNCERTAIN"}
+                                                        decision, reason, operation_ok = "UNCERTAIN", result["message"], False
+                                                    else:
+                                                        ok_sub = bool(raw_sub)
+                                                        post_dest = getattr(raw_sub, "destination", None) if ok_sub else None
+                                                        if ok_sub and post_dest is not None:
+                                                            if not self._is_valid_ai_ref(post_dest, app_name):
+                                                                ok_sub = False
+                                                                post_dest = None
+                                                            elif (
+                                                                str(getattr(bound_ref, "origin", "")).strip()
+                                                                and str(getattr(post_dest, "origin", "")).strip() != str(getattr(bound_ref, "origin", "")).strip()
+                                                            ) or (
+                                                                getattr(bound_ref, "tab_id", None) is not None
+                                                                and getattr(post_dest, "tab_id", None) != getattr(bound_ref, "tab_id", None)
+                                                            ) or (
+                                                                str(getattr(bound_ref, "document_nonce", "")).strip()
+                                                                and str(getattr(post_dest, "document_nonce", "")).strip() != str(getattr(bound_ref, "document_nonce", "")).strip()
+                                                            ):
+                                                                ok_sub = False
+                                                                post_dest = None
+                                                        final_dest = post_dest if (ok_sub and post_dest is not None) else bound_ref
+                                                        self._audit.update_external_review_state(
+                                                            review_id,
+                                                            pol.decision.value if ok_sub else "UNCERTAIN",
+                                                            "submitted" if ok_sub else "submit-failed",
+                                                        )
+                                                        result = {
+                                                            "message": "Prompt submitted." if ok_sub else "Outcome uncertain: submission did not confirm.",
+                                                            "dispatch_status": "COMPLETED" if ok_sub else "UNCERTAIN",
+                                                        }
+                                                        if ok_sub:
+                                                            dest_ser = self._serialize_ai_ref(final_dest)
+                                                            result["destination"] = dest_ser
+                                                            result["conversation"] = dest_ser
+                                                        decision = pol.decision.value if ok_sub else "UNCERTAIN"
+                                                        reason, operation_ok = result["message"], ok_sub
                 else:
                     raise PermissionError("ai_chat operation/effect mismatch")
             elif schema.driver == "instagram" and self._instagram is not None:

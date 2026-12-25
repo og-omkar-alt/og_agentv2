@@ -391,8 +391,48 @@
     };
   }
 
+  function matchesReadbackDestination(identity, expected) {
+    if (!identity || !identity.ok) {
+      return { ok: false, error: identity?.error || "Active conversation identity could not be verified." };
+    }
+    if (!expected || typeof expected !== "object") {
+      return { ok: false, error: "Missing expected destination identity for readback." };
+    }
+    if (String(expected.origin || "") !== CHATGPT_ORIGIN) {
+      return { ok: false, error: "Expected origin mismatch during readback." };
+    }
+    if (!expected.document_nonce || String(expected.document_nonce) !== DOCUMENT_NONCE) {
+      return { ok: false, error: "Document identity changed or nonce mismatch during readback." };
+    }
+    const expectBlank = Boolean(expected.is_blank_new_chat);
+    const expectCid = String(expected.conversation_id || "").trim();
+    if (expectBlank) {
+      if (expectCid) {
+        return { ok: false, error: "Ambiguous readback destination: both blank and conversation_id provided." };
+      }
+      // After first message in a blank new chat, ChatGPT may assign a /c/<id> in the same document.
+      return { ok: true };
+    }
+    if (!expectCid) {
+      return { ok: false, error: "Missing expected conversation_id during readback." };
+    }
+    if (identity.is_blank_new_chat || identity.conversation_id !== expectCid) {
+      return {
+        ok: false,
+        error: `Readback conversation ID mismatch: expected '${expectCid}', got '${identity.conversation_id || "(blank)"}'.`,
+      };
+    }
+    return { ok: true };
+  }
+
   async function handleWaitForCompletion(params) {
     assertOrigin();
+    const expected = params?.expected_destination;
+    const initCheck = matchesReadbackDestination(inspectConversationIdentity(), expected);
+    if (!initCheck.ok) {
+      return { ok: false, completed: false, response_text: "", error: initCheck.error };
+    }
+
     const timeoutSec = Math.max(1, Math.min(Number(params?.timeout_sec) || 25, 25));
     const deadline = Date.now() + timeoutSec * 1000;
     let lastText = "";
@@ -400,6 +440,15 @@
 
     while (Date.now() < deadline) {
       await sleep(300);
+      const pollCheck = matchesReadbackDestination(inspectConversationIdentity(), expected);
+      if (!pollCheck.ok) {
+        return {
+          ok: false,
+          completed: false,
+          response_text: "",
+          error: `Aborted during generation: ${pollCheck.error}`,
+        };
+      }
       const assistants = getMessageElements("assistant");
       const latest = assistants.length > 0 ? String(assistants[assistants.length - 1].innerText || "").trim() : "";
       const generating = isGenerating();
@@ -421,13 +470,18 @@
     return {
       ok: false,
       completed: false,
-      response_text: lastText,
+      response_text: "",
       error: "Timed out waiting for ChatGPT response completion.",
     };
   }
 
   function handleVerifyMessagePresent(params) {
     assertOrigin();
+    const expected = params?.expected_destination;
+    const check = matchesReadbackDestination(inspectConversationIdentity(), expected);
+    if (!check.ok) {
+      return { ok: false, present: false, error: check.error };
+    }
     const excerpt = String(params?.text_excerpt || "").trim().toLowerCase();
     if (!excerpt) {
       return { ok: false, present: false, error: "Empty text_excerpt." };
