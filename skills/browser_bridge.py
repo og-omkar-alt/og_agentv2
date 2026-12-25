@@ -110,9 +110,20 @@ class BrowserTransport(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _clean_dom_text(raw: Any, max_len: int = 200) -> str:
-    txt = _CTRL_CHARS_RE.sub(" ", str(raw or ""))
+import unicodedata
+
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+")
+
+
+def _normalize_match_text(raw: Any, max_len: int = 200) -> str:
+    txt = unicodedata.normalize("NFKC", str(raw or ""))
+    txt = _INVISIBLE_UNICODE_RE.sub("", txt).replace("\u00a0", " ")
+    txt = _CTRL_CHARS_RE.sub(" ", txt)
     return _WS_RE.sub(" ", txt).strip()[:max_len]
+
+
+def _clean_dom_text(raw: Any, max_len: int = 200) -> str:
+    return _normalize_match_text(raw, max_len=max_len)
 
 
 def is_dom_privacy_blind_spot(text: str, sender: str = "") -> tuple[bool, str]:
@@ -232,8 +243,8 @@ def _clean_group_query(raw: str) -> str:
 
 def verify_alias_in_user_prompt(recipient_alias: str, user_prompt: str) -> bool:
     """Strict Parameter Binding: the target alias MUST appear word-bounded in the trusted user prompt."""
-    alias = _clean_dom_text(recipient_alias, max_len=60).lower()
-    prompt_low = (user_prompt or "").lower()
+    alias = _normalize_match_text(recipient_alias, max_len=60).lower()
+    prompt_low = _normalize_match_text(user_prompt or "", max_len=4000).lower()
     if len(alias) < 2 or not prompt_low:
         return False
     return re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", prompt_low) is not None
@@ -249,7 +260,7 @@ def filter_bound_whatsapp_chats(
 
     Prevents the LLM or DOM injection from substituting an unrelated chat name.
     """
-    alias_clean = _clean_dom_text(recipient_alias, max_len=60).lower()
+    alias_clean = _normalize_match_text(recipient_alias, max_len=60).lower()
     if not alias_clean:
         return []
     if used_llm and not verify_alias_in_user_prompt(alias_clean, original_user_prompt):
@@ -258,7 +269,7 @@ def filter_bound_whatsapp_chats(
     alias_pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias_clean)}(?![A-Za-z0-9])", re.IGNORECASE)
     matched: list[WebWhatsAppChat] = []
     for chat in chats:
-        dn = chat.display_name.strip()
+        dn = _normalize_match_text(chat.display_name, max_len=80)
         dn_low = dn.lower()
         if dn_low == alias_clean or alias_pat.search(dn):
             matched.append(chat)
