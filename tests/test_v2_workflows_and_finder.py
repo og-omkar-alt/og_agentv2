@@ -251,6 +251,7 @@ class _MockAIChatBackend:
 
     def start_new_chat(self, app_name: str) -> bool:
         self.new_chats.append(app_name)
+        self._active_chatgpt_id = f"cgpt_new_{len(self.new_chats)}"
         return True
 
     def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]:
@@ -262,7 +263,8 @@ class _MockAIChatBackend:
 
     def get_active_conversation(self, app_name: str) -> ConversationRef | None:
         if app_name == "chatgpt":
-            return ConversationRef("cgpt_new_1", "New Chat", "chatgpt")
+            cid = getattr(self, "_active_chatgpt_id", "cgpt_old_0")
+            return ConversationRef(cid, "New Chat", "chatgpt")
         for c in self._convs:
             if c.title == self._active:
                 return c

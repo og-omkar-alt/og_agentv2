@@ -203,6 +203,57 @@ class BoundaryGateway:
             self._schemas["desktop.reveal_file"] = OperationSchema.load({"name": "desktop.reveal_file", "effects": ["os_state"], "driver": "desktop_reveal", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]})
         self.__file_driver = _LocalFileDriver(self._root)
 
+    def _wait_for_new_ai_conversation(
+        self,
+        app_name: str,
+        previous_id: str | None,
+        cancel_event=None,
+        timeout_sec: float = 0.5,
+        poll_interval_sec: float = 0.02,
+        required_stable_reads: int = 2,
+    ) -> tuple[Any | None, str, bool]:
+        """Poll until a genuinely new, stable, provider-matching conversation ID is observed."""
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        last_candidate_id = ""
+        stable_count = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None, "Cancelled while waiting for new conversation identity.", True
+            ref = self._ai_chat.get_active_conversation(app_name)
+            valid = (
+                ref is not None
+                and bool(str(ref.conversation_id).strip())
+                and str(ref.app).strip().lower() == app_name
+            )
+            if valid:
+                cid = str(ref.conversation_id).strip()
+                if previous_id is not None and cid == previous_id:
+                    last_candidate_id = ""
+                    stable_count = 0
+                elif cid == last_candidate_id:
+                    stable_count += 1
+                    if stable_count >= required_stable_reads:
+                        return ref, "", False
+                else:
+                    last_candidate_id = cid
+                    stable_count = 1
+            else:
+                last_candidate_id = ""
+                stable_count = 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (
+                    None,
+                    "Could not verify a genuinely new, stable conversation identity before timeout.",
+                    False,
+                )
+            wait_for = min(poll_interval_sec, remaining)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=wait_for):
+                    return None, "Cancelled while waiting for new conversation identity.", True
+            else:
+                time.sleep(wait_for)
+
     def _checkpoint(self, name: str) -> None:
         if self._hook:
             self._hook(name)
@@ -406,19 +457,29 @@ class BoundaryGateway:
                                 decision, reason, operation_ok = (pol.decision.value if ok_op else "ABORTED_TOCTOU"), result["message"], ok_op
                             elif operation == "ai_chat.start_new_chat":
                                 app_name = str(validated["app"]).strip().lower()
+                                prev_ref = self._ai_chat.get_active_conversation(app_name)
+                                previous_id = (
+                                    str(prev_ref.conversation_id).strip()
+                                    if prev_ref is not None
+                                    and str(prev_ref.app).strip().lower() == app_name
+                                    and str(prev_ref.conversation_id).strip()
+                                    else None
+                                )
                                 ok_op = bool(self._ai_chat.start_new_chat(app_name))
                                 if not ok_op:
                                     result = {"message": "Failed to start new chat.", "dispatch_status": "UNCERTAIN"}
                                     decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                                 else:
-                                    active_ref = self._ai_chat.get_active_conversation(app_name)
-                                    if (
-                                        active_ref is None
-                                        or not str(active_ref.conversation_id).strip()
-                                        or str(active_ref.app).strip().lower() != app_name
-                                    ):
-                                        result = {"message": "Could not verify stable conversation identity for new chat.", "dispatch_status": "UNCERTAIN"}
-                                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                    active_ref, wait_err, was_cancelled = self._wait_for_new_ai_conversation(
+                                        app_name, previous_id, cancel_event=cancel_event
+                                    )
+                                    if active_ref is None:
+                                        result = {
+                                            "message": wait_err,
+                                            "dispatch_status": "NOT_DISPATCHED" if was_cancelled else "UNCERTAIN",
+                                        }
+                                        decision = "CANCELLED" if was_cancelled else "ABORTED_TOCTOU"
+                                        reason, operation_ok = wait_err, False
                                     else:
                                         import secrets
                                         now = time.monotonic()

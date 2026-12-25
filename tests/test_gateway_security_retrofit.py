@@ -481,3 +481,87 @@ def test_desktop_reveal_cancel_from_before_dispatch_hook_prevents_explorer(tmp_p
     assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
     assert reveal_calls == []
     idx.close()
+
+
+def test_start_new_chat_prevents_stale_unstable_mismatch_and_cancel_binding(tmp_path: Path) -> None:
+    import threading
+
+    class _SequenceAI(_FakeAIChat):
+        def __init__(self, seq: list[ConversationRef | None], cancel_at_read: tuple[int, threading.Event] | None = None):
+            super().__init__()
+            self._seq = list(seq)
+            self._idx = 0
+            self._cancel_at = cancel_at_read
+
+        def start_new_chat(self, app_name: str) -> bool:
+            return True
+
+        def get_active_conversation(self, app_name: str) -> ConversationRef | None:
+            self._idx += 1
+            if self._cancel_at is not None and self._idx == self._cancel_at[0]:
+                self._cancel_at[1].set()
+            if not self._seq:
+                return None
+            pos = min(self._idx - 1, len(self._seq) - 1)
+            return self._seq[pos]
+
+    pol, audit = _policy(approve=True)
+
+    # 1. Genuinely new stable ID produces a binding
+    ai_ok = _SequenceAI([
+        ConversationRef("old_1", "Old", "chatgpt"),
+        ConversationRef("new_2", "New", "chatgpt"),
+        ConversationRef("new_2", "New", "chatgpt"),
+    ])
+    gw_ok = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_ok)
+    r_ok = gw_ok.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert r_ok["ok"] and r_ok["results"]["conversation"]["conversation_id"] == "new_2"
+    assert r_ok["results"]["binding_id"]
+
+    # 2. Old ID remaining active never produces a binding
+    ai_stale = _SequenceAI([ConversationRef("old_1", "Old", "chatgpt")])
+    gw_stale = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_stale)
+    r_stale = gw_stale.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert not r_stale["ok"] and r_stale["decision"] == "ABORTED_TOCTOU"
+    assert gw_stale._bound_ai_convs == {}
+
+    # 3. Initially returns old ID, then transitions to stable new ID -> binds only new ID
+    ai_async = _SequenceAI([
+        ConversationRef("old_1", "Old", "chatgpt"),
+        ConversationRef("old_1", "Old", "chatgpt"),
+        ConversationRef("new_async", "New", "chatgpt"),
+        ConversationRef("new_async", "New", "chatgpt"),
+    ])
+    gw_async = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_async)
+    r_async = gw_async.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert r_async["ok"] and r_async["results"]["conversation"]["conversation_id"] == "new_async"
+
+    # 4. Inconsistent/flapping IDs across consecutive reads -> no binding
+    flapping = [ConversationRef(f"id_{i}", "Flap", "chatgpt") for i in range(1, 80)]
+    ai_flap = _SequenceAI([ConversationRef("old_1", "Old", "chatgpt"), *flapping])
+    gw_flap = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_flap)
+    r_flap = gw_flap.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert not r_flap["ok"] and gw_flap._bound_ai_convs == {}
+
+    # 5. Provider mismatch -> no binding
+    ai_wrong_prov = _SequenceAI([
+        ConversationRef("old_1", "Old", "chatgpt"),
+        ConversationRef("new_x", "New", "gemini"),
+    ])
+    gw_wrong = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_wrong_prov)
+    r_wrong = gw_wrong.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}})
+    assert not r_wrong["ok"] and gw_wrong._bound_ai_convs == {}
+
+    # 6. Cancellation during polling -> CANCELLED, no binding
+    cancel = threading.Event()
+    ai_cancel = _SequenceAI(
+        [ConversationRef("old_1", "Old", "chatgpt")],
+        cancel_at_read=(2, cancel),
+    )
+    gw_cancel = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai_cancel)
+    r_cancel = gw_cancel.execute(
+        {"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}},
+        cancel_event=cancel,
+    )
+    assert not r_cancel["ok"] and r_cancel["decision"] == "CANCELLED"
+    assert gw_cancel._bound_ai_convs == {}
