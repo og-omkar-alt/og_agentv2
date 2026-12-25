@@ -490,3 +490,130 @@ def test_ambiguous_transport_failure_marks_audit_and_reservation_uncertain() -> 
         assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.failure_reason
     finally:
         daemon.shutdown()
+
+
+def test_kill_switch_before_dispatch_marks_aborted_not_dispatched_and_available() -> None:
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    video_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    daemon.youtube.search = lambda _q, limit=5: [  # type: ignore[method-assign]
+        YouTubeVideo("aaaaaaaaaaa", "Striver Linked List", "Striver", "12:00", video_url)
+    ]
+
+    sent_cmds: list[str] = []
+
+    class _RecordingTransport:
+        is_connected = True
+
+        def send_command(self, cmd: str, params: dict, timeout_sec: float | None = None, cancel_event=None) -> dict:
+            sent_cmds.append(cmd)
+            if cmd == "whatsapp.search_chats":
+                return {
+                    "ok": True,
+                    "chats": [{"chat_id": "wa:1", "display_name": "Nimish Rao", "last_message_snippet": "hi"}],
+                }
+            return {"ok": True, "draft_filled": True}
+
+    daemon.browser_bridge._transport = _RecordingTransport()
+    seen_dispatch = {"n": 0}
+
+    def _trip_kill_before_fill(checkpoint_name: str) -> None:
+        if checkpoint_name == "before_dispatch":
+            seen_dispatch["n"] += 1
+            if seen_dispatch["n"] == 2:
+                daemon.boundary_kill_switch.enabled = False
+
+    daemon.boundary_gateway._hook = _trip_kill_before_fill
+    try:
+        rep = daemon.run_youtube_to_whatsapp_draft(
+            topic="linked list",
+            contact_name="Nimish",
+            channel="Striver",
+            original_user_prompt="Search YouTube for linked list and send link to Nimish on WhatsApp",
+        )
+        assert not rep.ok
+        assert sent_cmds.count("whatsapp.fill_draft") == 0
+        key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
+            "whatsapp", "Nimish Rao", video_url
+        )
+        assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.AVAILABLE
+        review = daemon.audit.recent_external_reviews()[0]
+        assert review["decision"] == "ABORTED"
+        assert "outcome uncertain" not in rep.failure_reason.lower()
+    finally:
+        daemon.shutdown()
+
+
+def test_cancel_while_waiting_for_client_send_lock_returns_not_dispatched(tmp_path: Path) -> None:
+    from core.config_loader import BrowserBridgeSettings
+    from skills.browser_bridge import LocalBrowserBridgeServer
+
+    srv = LocalBrowserBridgeServer(
+        BrowserBridgeSettings(
+            enabled=True,
+            bind_host="127.0.0.1",
+            port=0,
+            token_file=str(tmp_path / "bridge_token.json"),
+            request_timeout_sec=5.0,
+        )
+    )
+    port = srv.start()
+    received_cmds: list[str] = []
+    peer_stop = threading.Event()
+
+    def _peer() -> None:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        sock.settimeout(0.2)
+        try:
+            _send_frame(sock, {"type": "auth", "token": srv.token})
+            _recv_frame(sock)
+            while not peer_stop.is_set():
+                try:
+                    msg = _recv_frame(sock)
+                except socket.timeout:
+                    continue
+                if msg is None:
+                    break
+                received_cmds.append(msg.get("cmd", ""))
+        finally:
+            sock.close()
+
+    peer = threading.Thread(target=_peer, daemon=True)
+    peer.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert srv.is_connected
+
+        cancel = threading.Event()
+        result_box: list[dict] = []
+
+        # Hold _client_send_lock so send_command passes its initial cancel check
+        # and blocks waiting for the lock.
+        srv._client_send_lock.acquire()
+        t = threading.Thread(
+            target=lambda: result_box.append(
+                srv.send_command("whatsapp.fill_draft", {"message": "test"}, cancel_event=cancel)
+            ),
+            daemon=True,
+        )
+        t.start()
+        time.sleep(0.05)  # allow thread to pass initial check and block on lock
+        cancel.set()
+        srv._client_send_lock.release()
+        t.join(timeout=2.0)
+
+        assert len(result_box) == 1
+        assert result_box[0]["ok"] is False
+        assert result_box[0].get("cancelled") is True
+        assert result_box[0].get("not_dispatched") is True
+        assert received_cmds.count("whatsapp.fill_draft") == 0
+    finally:
+        peer_stop.set()
+        peer.join(timeout=1.0)
+        srv.stop()
