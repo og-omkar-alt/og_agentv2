@@ -635,6 +635,24 @@ class BrowserBridgeSkill:
         if self._owned_server is not None:
             self._owned_server.stop()
 
+    def ping(self, timeout_sec: float = 5.0) -> tuple[bool, str]:
+        """Send a read-only Native Messaging ping over the existing transport."""
+        if not self._settings.enabled:
+            return False, "Browser bridge is disabled."
+        if not self._transport.is_connected:
+            return False, "Browser bridge extension is not connected."
+        bounded = max(1.0, min(float(timeout_sec), 5.0))
+        try:
+            resp = self._transport.send_command("ping", {}, timeout_sec=bounded)
+        except Exception as exc:
+            msg = redact_audit_summary(str(exc))[:160] or "Transport error."
+            return False, msg
+        if isinstance(resp, dict) and resp.get("ok") is True and resp.get("pong") is True:
+            return True, "PONG"
+        raw_err = resp.get("error") if isinstance(resp, dict) else "Invalid ping response."
+        safe_err = redact_audit_summary(str(raw_err or "Invalid ping response."))[:160]
+        return False, safe_err
+
     def search_gmail_web(
         self,
         query: str,

@@ -382,6 +382,7 @@ class AgentDaemon:
                 "  workflows             - List loaded workflows/*.yaml and any schema errors\n"
                 "  run <id> [--shadow]   - Run a deterministic YAML workflow\n"
                 "  status                - Show active modes, hook counters, index & Phase 3 status\n"
+                "  bridge-ping           - Send Native Messaging ping to connected browser extension\n"
                 "  logs [n]              - Show last n audit log entries (default 10)\n"
                 "  test-ask              - Test PolicyEngine ASK flow\n"
                 "  test-deny             - Test PolicyEngine DENY flow\n"
@@ -789,6 +790,12 @@ class AgentDaemon:
                 f"WhatsApp(ASK/Draft)={wa['contacts_count']} contact(s)\n"
                 f"Browser Bridge: enabled={bb['enabled']}, connected={bb['connected']}, port={bb['port']}"
             )
+
+        if cmd == "bridge-ping":
+            ok, detail = self.browser_bridge.ping()
+            if ok:
+                return "Browser bridge ping: PONG"
+            return f"Browser bridge ping: FAILED — {detail}"
 
         if cmd == "logs":
             limit = int(args[0]) if args and args[0].isdigit() else 10
