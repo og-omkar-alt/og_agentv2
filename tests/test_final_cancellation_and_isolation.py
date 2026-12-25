@@ -591,11 +591,27 @@ def test_cancel_while_waiting_for_client_send_lock_returns_not_dispatched(tmp_pa
         assert srv.is_connected
 
         cancel = threading.Event()
+        entered_lock_wait = threading.Event()
+        release_lock = threading.Event()
         result_box: list[dict] = []
 
-        # Hold _client_send_lock so send_command passes its initial cancel check
-        # and blocks waiting for the lock.
-        srv._client_send_lock.acquire()
+        class _SignalingLock:
+            """Deterministic lock wrapper signaling the moment send_command enters __enter__."""
+
+            def __init__(self, real_lock: threading.Lock) -> None:
+                self._real = real_lock
+
+            def __enter__(self):
+                entered_lock_wait.set()
+                release_lock.wait(timeout=2.0)
+                self._real.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self._real.release()
+
+        orig_lock = srv._client_send_lock
+        srv._client_send_lock = _SignalingLock(orig_lock)  # type: ignore[assignment]
         t = threading.Thread(
             target=lambda: result_box.append(
                 srv.send_command("whatsapp.fill_draft", {"message": "test"}, cancel_event=cancel)
@@ -603,9 +619,9 @@ def test_cancel_while_waiting_for_client_send_lock_returns_not_dispatched(tmp_pa
             daemon=True,
         )
         t.start()
-        time.sleep(0.05)  # allow thread to pass initial check and block on lock
+        assert entered_lock_wait.wait(timeout=2.0), "worker did not reach _client_send_lock"
         cancel.set()
-        srv._client_send_lock.release()
+        release_lock.set()
         t.join(timeout=2.0)
 
         assert len(result_box) == 1
@@ -617,3 +633,49 @@ def test_cancel_while_waiting_for_client_send_lock_returns_not_dispatched(tmp_pa
         peer_stop.set()
         peer.join(timeout=1.0)
         srv.stop()
+
+
+def test_transport_value_error_and_permission_error_stay_uncertain() -> None:
+    import pytest
+
+    for exc_cls in (ValueError, PermissionError):
+        daemon = AgentDaemon(
+            settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+            policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+            confirm_callback=lambda _r, _why: True,
+        )
+        daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+        video_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+        daemon.youtube.search = lambda _q, limit=5: [  # type: ignore[method-assign]
+            YouTubeVideo("aaaaaaaaaaa", "Striver Linked List", "Striver", "12:00", video_url)
+        ]
+
+        class _RaisingTransport:
+            is_connected = True
+
+            def send_command(self, cmd: str, params: dict, timeout_sec: float | None = None, cancel_event=None) -> dict:
+                if cmd == "whatsapp.search_chats":
+                    return {
+                        "ok": True,
+                        "chats": [{"chat_id": "wa:1", "display_name": "Nimish Rao", "last_message_snippet": "hi"}],
+                    }
+                raise exc_cls(f"simulated {exc_cls.__name__} during dispatch")
+
+        daemon.browser_bridge._transport = _RaisingTransport()
+        try:
+            rep = daemon.run_youtube_to_whatsapp_draft(
+                topic="linked list",
+                contact_name="Nimish",
+                channel="Striver",
+                original_user_prompt="Search YouTube for linked list and send link to Nimish on WhatsApp",
+            )
+            assert not rep.ok
+            key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
+                "whatsapp", "Nimish Rao", video_url
+            )
+            assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.IN_FLIGHT
+            review = daemon.audit.recent_external_reviews()[0]
+            assert review["decision"] == "UNCERTAIN"
+            assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.failure_reason
+        finally:
+            daemon.shutdown()
