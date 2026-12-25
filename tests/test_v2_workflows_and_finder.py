@@ -281,9 +281,18 @@ class _MockAIChatBackend:
     def get_active_conversation_title(self, app_name: str) -> str:
         return self._active
 
-    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None) -> bool:
+    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None):
+        from skills.ai_chat_bridge import SubmissionResult
         self.submitted.append((app_name, text))
-        return True
+        if expected_destination is not None and getattr(expected_destination, "is_blank_new_chat", False):
+            return SubmissionResult(ok=True, destination=ConversationRef(
+                "cgpt_assigned_1", "New Chat", app_name,
+                origin=expected_destination.origin,
+                tab_id=expected_destination.tab_id,
+                document_nonce=expected_destination.document_nonce,
+                is_blank_new_chat=False,
+            ))
+        return SubmissionResult(ok=True, destination=expected_destination)
 
     def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None) -> GenerationResult:
         return GenerationResult(completed=True, response_text=self._response_text)

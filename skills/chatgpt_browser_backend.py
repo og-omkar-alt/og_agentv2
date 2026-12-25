@@ -140,6 +140,13 @@ class BrowserChatGPTBackend:
             raise ValueError("Non-blank expected destination must include a conversation_id.")
         return expected_destination
 
+    @classmethod
+    def _validate_readback_destination(cls, expected_destination: ConversationRef | None) -> ConversationRef:
+        dest = cls._validate_expected_destination(expected_destination)
+        if dest.is_blank_new_chat or not dest.conversation_id.strip():
+            raise ValueError("Readback requires a concrete, non-blank expected conversation_id.")
+        return dest
+
     def submit_prompt(
         self,
         app_name: str,
@@ -180,6 +187,8 @@ class BrowserChatGPTBackend:
         )
         if (
             post_ref is None
+            or post_ref.is_blank_new_chat
+            or not post_ref.conversation_id.strip()
             or post_ref.origin != dest.origin
             or post_ref.tab_id != dest.tab_id
             or post_ref.document_nonce != dest.document_nonce
@@ -187,7 +196,13 @@ class BrowserChatGPTBackend:
             return SubmissionResult(
                 ok=False,
                 destination=None,
-                error="Post-submission destination identity mismatch or incomplete.",
+                error="Post-submission destination identity mismatch, incomplete, or still blank.",
+            )
+        if not dest.is_blank_new_chat and post_ref.conversation_id != dest.conversation_id:
+            return SubmissionResult(
+                ok=False,
+                destination=None,
+                error="Post-submission conversation ID changed unexpectedly.",
             )
         return SubmissionResult(ok=True, destination=post_ref, error="")
 
@@ -199,7 +214,7 @@ class BrowserChatGPTBackend:
         expected_destination: ConversationRef | None = None,
     ) -> GenerationResult:
         self._require_chatgpt(app_name)
-        dest = self._validate_expected_destination(expected_destination)
+        dest = self._validate_readback_destination(expected_destination)
         bounded = max(1.0, min(float(timeout_sec), 25.0))
         resp = self._send(
             "ai_chat.wait_for_completion",
@@ -230,7 +245,7 @@ class BrowserChatGPTBackend:
         expected_destination: ConversationRef | None = None,
     ) -> bool:
         self._require_chatgpt(app_name)
-        dest = self._validate_expected_destination(expected_destination)
+        dest = self._validate_readback_destination(expected_destination)
         excerpt = str(text_excerpt or "").strip()
         if not excerpt:
             return False

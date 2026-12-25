@@ -71,9 +71,11 @@ class FakeChatGPTTransport:
             "submitted": True,
             "verified": True,
             "origin": CHATGPT_ORIGIN,
+            "tab_id": 101,
             "document_nonce": "nonce-new-002",
-            "conversation_id": "",
-            "is_blank_new_chat": True,
+            "conversation_id": "conv-created-002",
+            "is_blank_new_chat": False,
+            "title": "New Chat",
         }
         self.on_get_active = None
         self.on_submit = None
@@ -736,3 +738,168 @@ function makeEnv(initialPath, assistantText, onPoll) {{
     assert data["switched"]["ok"] is False
     assert data["switched"]["response_text"] == ""
     assert "SECRET-LEAK-CHECK" not in json.dumps(data["switched"])
+
+
+# ---------------------------------------------------------------------------
+# Phase 6.2 — Structured SubmissionResult & Blank-Chat Readback Closure Tests
+# ---------------------------------------------------------------------------
+
+def test_phase62_bare_true_and_missing_or_invalid_destination_are_uncertain(tmp_path: Path) -> None:
+    """Invariant: submit_prompt returning bare True, destination=None, or invalid dest -> UNCERTAIN (never COMPLETED)."""
+    from skills.ai_chat_bridge import SubmissionResult
+
+    ref = _make_existing_ref()
+
+    for label, ret_val in [
+        ("bare_true", True),
+        ("dest_none", SubmissionResult(ok=True, destination=None)),
+        ("dest_blank", SubmissionResult(ok=True, destination=_make_blank_ref(tab_id=101, nonce="nonce-old-1"))),
+        ("dest_wrong_cid", SubmissionResult(ok=True, destination=_make_existing_ref(cid="conv-other-999", tab_id=101, nonce="nonce-old-1"))),
+        ("dest_wrong_nonce", SubmissionResult(ok=True, destination=_make_existing_ref(cid=ref.conversation_id, tab_id=101, nonce="nonce-swap"))),
+    ]:
+        calls = {"submit": 0}
+
+        class _MockAI:
+            def open_app(self, app_name: str) -> bool:
+                return True
+            def start_new_chat(self, app_name: str) -> bool:
+                return True
+            def list_conversations(self, app_name: str, query: str):
+                return [ref]
+            def open_conversation(self, app_name: str, r: ConversationRef) -> bool:
+                return True
+            def get_active_conversation(self, app_name: str):
+                return ref
+            def get_active_conversation_title(self, app_name: str) -> str:
+                return ref.title
+            def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None):
+                calls["submit"] += 1
+                return ret_val
+            def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None):
+                raise AssertionError("should not be called")
+            def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
+                return False
+
+        sub_dir = tmp_path / label
+        audit = AuditStore(sub_dir / "audit.db")
+        policy_cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+        privacy = PrivacyGuard(policy_cfg, context_provider=lambda: ForegroundContext("chrome.exe", "ChatGPT"))
+        policy = PolicyEngine(policy_cfg, audit, privacy, confirm_callback=lambda *_: _approve_outcome())
+        gw = BoundaryGateway(sub_dir, audit, policy=policy, ai_chat_backend=_MockAI(), memory_path=sub_dir / "m.json")
+        bid = gw.execute(
+            {"operation": "ai_chat.open_conversation", "params": {"app": "chatgpt", "conversation_id": ref.conversation_id, "title": "Existing"}},
+            used_llm=False,
+        )["results"]["binding_id"]
+        res = gw.execute(
+            {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Hello"}},
+            used_llm=False,
+        )
+        assert res["ok"] is False, label
+        assert res["decision"] == "UNCERTAIN", label
+        assert res["results"]["dispatch_status"] == "UNCERTAIN", label
+        assert "destination" not in res["results"], label
+        assert calls["submit"] == 1, label
+
+
+def test_phase62_blank_chat_remains_blank_after_send_is_uncertain(tmp_path: Path) -> None:
+    """Invariant: if ChatGPT never assigns a concrete conversation_id after Send, return UNCERTAIN."""
+    transport = FakeChatGPTTransport()
+    transport.submit_response = {
+        "ok": True,
+        "submitted": True,
+        "verified": True,
+        "origin": CHATGPT_ORIGIN,
+        "tab_id": 101,
+        "document_nonce": "nonce-new-002",
+        "conversation_id": "",
+        "is_blank_new_chat": True,
+        "title": "New chat",
+    }
+    gw, _backend, _audit = _make_gateway(tmp_path, transport)
+    bid = gw.execute({"operation": "ai_chat.start_new_chat", "params": {"app": "chatgpt"}}, used_llm=False)["results"]["binding_id"]
+    res = gw.execute(
+        {"operation": "ai_chat.submit_prompt", "params": {"app": "chatgpt", "binding_id": bid, "prompt": "Hello"}},
+        used_llm=False,
+    )
+    assert res["ok"] is False
+    assert res["decision"] == "UNCERTAIN"
+    assert res["results"]["dispatch_status"] == "UNCERTAIN"
+
+
+def test_phase62_readback_rejects_blank_destination() -> None:
+    """Invariant: blank destination can never authorize wait_for_completion or verify_message_present."""
+    transport = FakeChatGPTTransport()
+    backend = BrowserChatGPTBackend(transport)
+    blank = _make_blank_ref()
+    with pytest.raises(ValueError, match="non-blank"):
+        backend.wait_for_completion("chatgpt", timeout_sec=5.0, expected_destination=blank)
+    with pytest.raises(ValueError, match="non-blank"):
+        backend.verify_message_present("chatgpt", "hello", expected_destination=blank)
+    assert not any(c in ("ai_chat.wait_for_completion", "ai_chat.verify_message_present") for c, _ in transport.sent)
+
+
+def test_phase62_content_js_rejects_blank_readback_and_nonce_swap_via_node() -> None:
+    """Invariant: chatgpt_content.js rejects blank expected destination and aborts on nonce/conversation swap."""
+    script_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "chatgpt_content.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+
+function makeEnv(initialPath, assistantText) {{
+  let listener = null;
+  let pathname = initialPath;
+  const ctx = {{
+    window: {{
+      location: {{ origin: 'https://chatgpt.com', get pathname() {{ return pathname; }} }},
+      getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+      HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
+    }},
+    document: {{
+      title: 'ChatGPT',
+      querySelector() {{ return null; }},
+      querySelectorAll(sel) {{
+        if (sel.includes('assistant') || sel === '[data-message-author-role]') {{
+          return [{{ innerText: assistantText }}];
+        }}
+        return [];
+      }},
+    }},
+    Event: function Event(t) {{ this.type = t; }},
+    InputEvent: function InputEvent(t) {{ this.type = t; }},
+    crypto: require('crypto').webcrypto,
+    chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+    setTimeout, clearTimeout, Date, console,
+  }};
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+  return (cmd, params) => new Promise((resolve) => listener({{ cmd, params }}, null, resolve));
+}}
+
+(async () => {{
+  const send = makeEnv('/c/convA123456', 'SECRET-BLANK-WILDCARD');
+  const ident = await send('ai_chat.get_active_conversation', {{}});
+  const blankWait = await send('ai_chat.wait_for_completion', {{
+    timeout_sec: 1,
+    expected_destination: {{ origin: 'https://chatgpt.com', document_nonce: ident.document_nonce, conversation_id: '', is_blank_new_chat: true }},
+  }});
+  const blankVerify = await send('ai_chat.verify_message_present', {{
+    text_excerpt: 'SECRET',
+    expected_destination: {{ origin: 'https://chatgpt.com', document_nonce: ident.document_nonce, conversation_id: '', is_blank_new_chat: true }},
+  }});
+  const badNonceWait = await send('ai_chat.wait_for_completion', {{
+    timeout_sec: 1,
+    expected_destination: {{ origin: 'https://chatgpt.com', document_nonce: 'stale-nonce', conversation_id: 'convA123456', is_blank_new_chat: false }},
+  }});
+  console.log(JSON.stringify({{ blankWait, blankVerify, badNonceWait }}));
+}})();
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+
+    assert data["blankWait"]["ok"] is False
+    assert data["blankWait"]["response_text"] == ""
+    assert data["blankVerify"]["ok"] is False
+    assert data["blankVerify"]["present"] is False
+    assert data["badNonceWait"]["ok"] is False
+    assert data["badNonceWait"]["response_text"] == ""
+    assert "SECRET-BLANK-WILDCARD" not in json.dumps(data)

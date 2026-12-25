@@ -363,31 +363,50 @@
       };
     }
 
-    // 4. Verify message was actually submitted (do NOT claim success just from inserting text)
+    // 4. Verify message turn appeared AND a concrete non-blank conversation ID is established.
     const excerpt = text.trim().slice(0, 60).toLowerCase();
+    const expectBlank = Boolean(expected.is_blank_new_chat);
+    const expectCid = String(expected.conversation_id || "").trim();
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       await sleep(150);
+      const postIdent = inspectConversationIdentity();
+      if (!postIdent.ok || postIdent.origin !== CHATGPT_ORIGIN || postIdent.document_nonce !== DOCUMENT_NONCE) {
+        return {
+          ok: false,
+          uncertain: true,
+          error: "Outcome uncertain: origin or document identity changed after Send.",
+        };
+      }
       const userEls = getMessageElements("user");
       const newTurn = userEls.length > beforeUserTurns;
       const lastUserText = userEls.length > 0 ? String(userEls[userEls.length - 1].innerText || "").toLowerCase() : "";
-      if ((newTurn && lastUserText.includes(excerpt)) || isGenerating()) {
-        const postIdent = inspectConversationIdentity();
+      const messageVerified = newTurn && lastUserText.includes(excerpt);
+      const hasConcreteId = !postIdent.is_blank_new_chat && Boolean(postIdent.conversation_id);
+      if (hasConcreteId && !expectBlank && postIdent.conversation_id !== expectCid) {
+        return {
+          ok: false,
+          uncertain: true,
+          error: `Outcome uncertain: conversation ID changed after Send (expected '${expectCid}', got '${postIdent.conversation_id}').`,
+        };
+      }
+      if (messageVerified && hasConcreteId) {
         return {
           ok: true,
           submitted: true,
           verified: true,
           origin: CHATGPT_ORIGIN,
           document_nonce: DOCUMENT_NONCE,
-          conversation_id: postIdent.ok ? postIdent.conversation_id : "",
-          is_blank_new_chat: postIdent.ok ? Boolean(postIdent.is_blank_new_chat) : false,
+          conversation_id: postIdent.conversation_id,
+          is_blank_new_chat: false,
+          title: postIdent.title || "",
         };
       }
     }
     return {
       ok: false,
       uncertain: true,
-      error: "Outcome uncertain: Send was clicked, but prompt submission could not be verified in the DOM.",
+      error: "Outcome uncertain: Send was clicked, but verified user message and concrete conversation ID were not confirmed.",
     };
   }
 
@@ -404,15 +423,10 @@
     if (!expected.document_nonce || String(expected.document_nonce) !== DOCUMENT_NONCE) {
       return { ok: false, error: "Document identity changed or nonce mismatch during readback." };
     }
-    const expectBlank = Boolean(expected.is_blank_new_chat);
-    const expectCid = String(expected.conversation_id || "").trim();
-    if (expectBlank) {
-      if (expectCid) {
-        return { ok: false, error: "Ambiguous readback destination: both blank and conversation_id provided." };
-      }
-      // After first message in a blank new chat, ChatGPT may assign a /c/<id> in the same document.
-      return { ok: true };
+    if (Boolean(expected.is_blank_new_chat)) {
+      return { ok: false, error: "Blank new chat destination cannot authorize reading message content." };
     }
+    const expectCid = String(expected.conversation_id || "").trim();
     if (!expectCid) {
       return { ok: false, error: "Missing expected conversation_id during readback." };
     }

@@ -783,36 +783,59 @@ class BoundaryGateway:
                                                         result = {"message": f"Outcome uncertain during submission: {sub_exc}", "dispatch_status": "UNCERTAIN"}
                                                         decision, reason, operation_ok = "UNCERTAIN", result["message"], False
                                                     else:
-                                                        ok_sub = bool(raw_sub)
-                                                        post_dest = getattr(raw_sub, "destination", None) if ok_sub else None
-                                                        if ok_sub and post_dest is not None:
-                                                            if not self._is_valid_ai_ref(post_dest, app_name):
+                                                        from skills.ai_chat_bridge import SubmissionResult
+
+                                                        err_detail = ""
+                                                        post_dest = None
+                                                        if not isinstance(raw_sub, SubmissionResult):
+                                                            ok_sub = False
+                                                            err_detail = "Outcome uncertain: backend submit_prompt did not return a structured SubmissionResult."
+                                                        elif not raw_sub.ok:
+                                                            ok_sub = False
+                                                            err_detail = raw_sub.error or "Outcome uncertain: submission did not confirm."
+                                                        elif raw_sub.destination is None:
+                                                            ok_sub = False
+                                                            err_detail = "Outcome uncertain: SubmissionResult is missing a verified destination."
+                                                        else:
+                                                            cand_dest = raw_sub.destination
+                                                            if not self._is_valid_ai_ref(cand_dest, app_name):
                                                                 ok_sub = False
-                                                                post_dest = None
+                                                                err_detail = "Outcome uncertain: post-submission destination identity is invalid."
+                                                            elif bool(getattr(cand_dest, "is_blank_new_chat", False)) or not str(getattr(cand_dest, "conversation_id", "")).strip():
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: post-submission conversation ID was not assigned."
                                                             elif (
                                                                 str(getattr(bound_ref, "origin", "")).strip()
-                                                                and str(getattr(post_dest, "origin", "")).strip() != str(getattr(bound_ref, "origin", "")).strip()
+                                                                and str(getattr(cand_dest, "origin", "")).strip() != str(getattr(bound_ref, "origin", "")).strip()
                                                             ) or (
                                                                 getattr(bound_ref, "tab_id", None) is not None
-                                                                and getattr(post_dest, "tab_id", None) != getattr(bound_ref, "tab_id", None)
+                                                                and getattr(cand_dest, "tab_id", None) != getattr(bound_ref, "tab_id", None)
                                                             ) or (
                                                                 str(getattr(bound_ref, "document_nonce", "")).strip()
-                                                                and str(getattr(post_dest, "document_nonce", "")).strip() != str(getattr(bound_ref, "document_nonce", "")).strip()
+                                                                and str(getattr(cand_dest, "document_nonce", "")).strip() != str(getattr(bound_ref, "document_nonce", "")).strip()
                                                             ):
                                                                 ok_sub = False
-                                                                post_dest = None
-                                                        final_dest = post_dest if (ok_sub and post_dest is not None) else bound_ref
+                                                                err_detail = "Outcome uncertain: post-submission browser identity changed unexpectedly."
+                                                            elif (
+                                                                not bool(getattr(bound_ref, "is_blank_new_chat", False))
+                                                                and str(getattr(cand_dest, "conversation_id", "")).strip() != str(getattr(bound_ref, "conversation_id", "")).strip()
+                                                            ):
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: existing conversation ID changed after submission."
+                                                            else:
+                                                                ok_sub = True
+                                                                post_dest = cand_dest
                                                         self._audit.update_external_review_state(
                                                             review_id,
                                                             pol.decision.value if ok_sub else "UNCERTAIN",
                                                             "submitted" if ok_sub else "submit-failed",
                                                         )
                                                         result = {
-                                                            "message": "Prompt submitted." if ok_sub else "Outcome uncertain: submission did not confirm.",
+                                                            "message": "Prompt submitted." if ok_sub else err_detail,
                                                             "dispatch_status": "COMPLETED" if ok_sub else "UNCERTAIN",
                                                         }
-                                                        if ok_sub:
-                                                            dest_ser = self._serialize_ai_ref(final_dest)
+                                                        if ok_sub and post_dest is not None:
+                                                            dest_ser = self._serialize_ai_ref(post_dest)
                                                             result["destination"] = dest_ser
                                                             result["conversation"] = dest_ser
                                                         decision = pol.decision.value if ok_sub else "UNCERTAIN"

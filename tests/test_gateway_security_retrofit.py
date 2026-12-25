@@ -11,7 +11,7 @@ from core.policy_engine import PolicyEngine
 from core.privacy_guard import ForegroundContext, PrivacyGuard
 from core.storage import AuditStore
 from core.workflow_engine import DynamicWorkflowRunner, StepDef
-from skills.ai_chat_bridge import ConversationRef, GenerationResult
+from skills.ai_chat_bridge import ConversationRef, GenerationResult, SubmissionResult
 from skills.browser_bridge import WebWhatsAppChat, filter_bound_whatsapp_chats
 from skills.desktop_apps import DesktopAppsSkill
 from skills.instagram_reels import ReelState
@@ -82,9 +82,9 @@ class _FakeAIChat:
         ref = self.get_active_conversation(app_name)
         return ref.title if ref is not None else ""
 
-    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None) -> bool:
+    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None) -> SubmissionResult:
         self.submitted.append((app_name, text))
-        return True
+        return SubmissionResult(ok=True, destination=expected_destination)
 
     def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None) -> GenerationResult:
         return GenerationResult(True, "Answer body")

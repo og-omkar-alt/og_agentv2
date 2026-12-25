@@ -75,7 +75,7 @@ class AIChatBackend(Protocol):
         *,
         expected_destination: ConversationRef | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> bool | SubmissionResult: ...
+    ) -> SubmissionResult: ...
     def wait_for_completion(
         self,
         app_name: str,
