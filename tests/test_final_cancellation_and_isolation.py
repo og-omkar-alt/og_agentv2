@@ -360,3 +360,133 @@ def test_cancel_during_final_revalidation_releases_reservation_to_available() ->
         assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.AVAILABLE
     finally:
         daemon.shutdown()
+
+
+def test_cancel_between_driver_check_and_transport_send_releases_reservation(tmp_path: Path) -> None:
+    """Trigger cancel strictly between BrowserGatewayDriver's pre-dispatch check and TCP send."""
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    daemon.browser_bridge._owned_server._token_path = tmp_path / "bridge_token.json"
+    port = daemon.browser_bridge.start()
+
+    video_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    daemon.youtube.search = lambda _q, limit=5: [  # type: ignore[method-assign]
+        YouTubeVideo("aaaaaaaaaaa", "Striver Linked List", "Striver", "12:00", video_url)
+    ]
+
+    cancel = threading.Event()
+    received_cmds: list[str] = []
+    peer_stop = threading.Event()
+
+    def _peer() -> None:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        sock.settimeout(0.2)
+        try:
+            _send_frame(sock, {"type": "auth", "token": daemon.browser_bridge._owned_server.token})
+            _recv_frame(sock)
+            while not peer_stop.is_set():
+                try:
+                    msg = _recv_frame(sock)
+                except socket.timeout:
+                    continue
+                if msg is None:
+                    break
+                cmd = msg.get("cmd", "")
+                received_cmds.append(cmd)
+                if cmd == "whatsapp.search_chats":
+                    _send_frame(
+                        sock,
+                        {
+                            "id": msg["id"],
+                            "ok": True,
+                            "chats": [{"chat_id": "wa:1", "display_name": "Nimish Rao", "last_message_snippet": "hi"}],
+                        },
+                    )
+        finally:
+            sock.close()
+
+    peer = threading.Thread(target=_peer, daemon=True)
+    peer.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not daemon.browser_bridge.is_connected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert daemon.browser_bridge.is_connected
+
+        # Wrap LocalBrowserBridgeServer.send_command to flip cancel strictly AFTER
+        # BrowserGatewayDriver's pre-dispatch check has already passed.
+        orig_send = daemon.browser_bridge._owned_server.send_command
+
+        def _cancel_right_before_send(cmd, params, timeout_sec=None, cancel_event=None):
+            if cmd == "whatsapp.fill_draft" and cancel_event is not None:
+                cancel.set()
+            return orig_send(cmd, params, timeout_sec=timeout_sec, cancel_event=cancel_event)
+
+        daemon.browser_bridge._owned_server.send_command = _cancel_right_before_send  # type: ignore[method-assign]
+        rep = daemon.run_youtube_to_whatsapp_draft(
+            topic="linked list",
+            contact_name="Nimish",
+            channel="Striver",
+            original_user_prompt="Search YouTube for linked list and send link to Nimish on WhatsApp",
+            cancel_event=cancel,
+        )
+        assert not rep.ok
+        assert received_cmds.count("whatsapp.fill_draft") == 0
+        key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
+            "whatsapp", "Nimish Rao", video_url
+        )
+        assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.AVAILABLE
+        review = daemon.audit.recent_external_reviews()[0]
+        assert review["decision"] == "CANCELLED"
+    finally:
+        peer_stop.set()
+        peer.join(timeout=1.0)
+        daemon.shutdown()
+
+
+def test_ambiguous_transport_failure_marks_audit_and_reservation_uncertain() -> None:
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda _r, _why: True,
+    )
+    daemon.privacy._context_provider = lambda: ForegroundContext("code.exe", "Chrome")
+    video_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    daemon.youtube.search = lambda _q, limit=5: [  # type: ignore[method-assign]
+        YouTubeVideo("aaaaaaaaaaa", "Striver Linked List", "Striver", "12:00", video_url)
+    ]
+
+    class _AmbiguousTransport:
+        is_connected = True
+
+        def send_command(self, cmd: str, params: dict, timeout_sec: float | None = None, cancel_event=None) -> dict:
+            if cmd == "whatsapp.search_chats":
+                return {
+                    "ok": True,
+                    "chats": [{"chat_id": "wa:1", "display_name": "Nimish Rao", "last_message_snippet": "hi"}],
+                }
+            # Ambiguous failure without explicit not_dispatched
+            return {"ok": False, "error": "connection dropped mid-flight"}
+
+    daemon.browser_bridge._transport = _AmbiguousTransport()
+    try:
+        rep = daemon.run_youtube_to_whatsapp_draft(
+            topic="linked list",
+            contact_name="Nimish",
+            channel="Striver",
+            original_user_prompt="Search YouTube for linked list and send link to Nimish on WhatsApp",
+        )
+        assert not rep.ok
+        key = daemon.dynamic_workflow_runner.duplicate_guard.make_key(
+            "whatsapp", "Nimish Rao", video_url
+        )
+        assert daemon.dynamic_workflow_runner.duplicate_guard.state(key) == ReservationState.IN_FLIGHT
+        review = daemon.audit.recent_external_reviews()[0]
+        assert review["decision"] == "UNCERTAIN"
+        assert "Outcome uncertain. Please inspect WhatsApp Web." in rep.failure_reason
+    finally:
+        daemon.shutdown()
