@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -203,48 +204,153 @@ class BoundaryGateway:
             self._schemas["desktop.reveal_file"] = OperationSchema.load({"name": "desktop.reveal_file", "effects": ["os_state"], "driver": "desktop_reveal", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]})
         self.__file_driver = _LocalFileDriver(self._root)
 
+    @staticmethod
+    def _is_valid_ai_ref(ref: Any, app_name: str) -> bool:
+        if ref is None or str(getattr(ref, "app", "")).strip().lower() != app_name:
+            return False
+        cid = str(getattr(ref, "conversation_id", "")).strip()
+        is_blank = bool(getattr(ref, "is_blank_new_chat", False))
+        if is_blank:
+            origin = str(getattr(ref, "origin", "")).strip()
+            tab_id = getattr(ref, "tab_id", None)
+            nonce = str(getattr(ref, "document_nonce", "")).strip()
+            return (not cid) and bool(origin) and isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0 and bool(nonce)
+        return bool(cid)
+
+    @classmethod
+    def _ai_ref_matches(cls, expected: Any, actual: Any, app_name: str) -> bool:
+        if not cls._is_valid_ai_ref(expected, app_name) or not cls._is_valid_ai_ref(actual, app_name):
+            return False
+        exp_blank = bool(getattr(expected, "is_blank_new_chat", False))
+        act_blank = bool(getattr(actual, "is_blank_new_chat", False))
+        if exp_blank != act_blank:
+            return False
+        if exp_blank:
+            return (
+                str(getattr(expected, "origin", "")).strip() == str(getattr(actual, "origin", "")).strip()
+                and getattr(expected, "tab_id", None) == getattr(actual, "tab_id", None)
+                and str(getattr(expected, "document_nonce", "")).strip() == str(getattr(actual, "document_nonce", "")).strip()
+            )
+        if str(getattr(expected, "conversation_id", "")).strip() != str(getattr(actual, "conversation_id", "")).strip():
+            return False
+        exp_origin = str(getattr(expected, "origin", "")).strip()
+        if exp_origin and str(getattr(actual, "origin", "")).strip() != exp_origin:
+            return False
+        exp_tab = getattr(expected, "tab_id", None)
+        if exp_tab is not None and getattr(actual, "tab_id", None) != exp_tab:
+            return False
+        exp_nonce = str(getattr(expected, "document_nonce", "")).strip()
+        if exp_nonce and str(getattr(actual, "document_nonce", "")).strip() != exp_nonce:
+            return False
+        return True
+
+    @classmethod
+    def _ai_ref_identity_key(cls, ref: Any) -> tuple[Any, ...]:
+        if bool(getattr(ref, "is_blank_new_chat", False)):
+            return (
+                "blank",
+                str(getattr(ref, "origin", "")).strip(),
+                getattr(ref, "tab_id", None),
+                str(getattr(ref, "document_nonce", "")).strip(),
+            )
+        return (
+            "conv",
+            str(getattr(ref, "conversation_id", "")).strip(),
+            str(getattr(ref, "origin", "")).strip(),
+            getattr(ref, "tab_id", None),
+            str(getattr(ref, "document_nonce", "")).strip(),
+        )
+
+    @classmethod
+    def _is_new_ai_transition(cls, prev_ref: Any, cand_ref: Any, app_name: str) -> bool:
+        if not cls._is_valid_ai_ref(prev_ref, app_name) or not cls._is_valid_ai_ref(cand_ref, app_name):
+            return False
+        prev_blank = bool(getattr(prev_ref, "is_blank_new_chat", False))
+        cand_blank = bool(getattr(cand_ref, "is_blank_new_chat", False))
+        if cand_blank:
+            if not prev_blank:
+                return True
+            return (
+                str(getattr(cand_ref, "document_nonce", "")).strip() != str(getattr(prev_ref, "document_nonce", "")).strip()
+                or getattr(cand_ref, "tab_id", None) != getattr(prev_ref, "tab_id", None)
+            )
+        if prev_blank:
+            return True
+        return str(getattr(cand_ref, "conversation_id", "")).strip() != str(getattr(prev_ref, "conversation_id", "")).strip()
+
+    @staticmethod
+    def _serialize_ai_ref(ref: Any) -> dict[str, object]:
+        out: dict[str, object] = {
+            "conversation_id": str(getattr(ref, "conversation_id", "")),
+            "title": str(getattr(ref, "title", "")),
+            "app": str(getattr(ref, "app", "")),
+        }
+        origin = str(getattr(ref, "origin", "")).strip()
+        if origin:
+            out["origin"] = origin
+        tab_id = getattr(ref, "tab_id", None)
+        if tab_id is not None:
+            out["tab_id"] = tab_id
+        nonce = str(getattr(ref, "document_nonce", "")).strip()
+        if nonce:
+            out["document_nonce"] = nonce
+        if bool(getattr(ref, "is_blank_new_chat", False)):
+            out["is_blank_new_chat"] = True
+        return out
+
     def _wait_for_new_ai_conversation(
         self,
         app_name: str,
-        previous_id: str,
+        previous_id: str | Any,
         cancel_event=None,
         timeout_sec: float = 0.5,
         poll_interval_sec: float = 0.02,
         required_stable_reads: int = 2,
     ) -> tuple[Any | None, str, bool]:
-        """Poll until a genuinely new, stable, provider-matching conversation ID is observed.
+        """Poll until a genuinely new, stable, provider-matching conversation identity is observed.
 
-        Requires a trustworthy non-empty `previous_id`; never accepts any stable ID
-        when the baseline is missing.
+        Requires a trustworthy baseline (`previous_id` non-empty string or valid ConversationRef);
+        never accepts any stable identity when the baseline is missing.
         """
-        if not str(previous_id or "").strip():
-            return None, "Cannot verify a new conversation without a valid previous conversation ID.", False
+        if isinstance(previous_id, str):
+            prev_id_str = previous_id.strip()
+            if not prev_id_str:
+                return None, "Cannot verify a new conversation without a valid previous conversation ID.", False
+            prev_ref = None
+        else:
+            prev_ref = previous_id
+            prev_id_str = ""
+            if not self._is_valid_ai_ref(prev_ref, app_name):
+                return None, "Cannot verify a new conversation without a valid previous conversation identity.", False
+
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
-        last_candidate_id = ""
+        last_candidate_key: tuple[Any, ...] | None = None
         stable_count = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return None, "Cancelled while waiting for new conversation identity.", True
             ref = self._ai_chat.get_active_conversation(app_name)
-            valid = (
-                ref is not None
-                and bool(str(ref.conversation_id).strip())
-                and str(ref.app).strip().lower() == app_name
-            )
+            valid = self._is_valid_ai_ref(ref, app_name)
             if valid:
-                cid = str(ref.conversation_id).strip()
-                if cid == previous_id:
-                    last_candidate_id = ""
+                is_new = (
+                    (str(ref.conversation_id).strip() != prev_id_str and not bool(getattr(ref, "is_blank_new_chat", False)))
+                    if prev_ref is None
+                    else self._is_new_ai_transition(prev_ref, ref, app_name)
+                )
+                if not is_new:
+                    last_candidate_key = None
                     stable_count = 0
-                elif cid == last_candidate_id:
-                    stable_count += 1
-                    if stable_count >= required_stable_reads:
-                        return ref, "", False
                 else:
-                    last_candidate_id = cid
-                    stable_count = 1
+                    cand_key = self._ai_ref_identity_key(ref)
+                    if cand_key == last_candidate_key:
+                        stable_count += 1
+                        if stable_count >= required_stable_reads:
+                            return ref, "", False
+                    else:
+                        last_candidate_key = cand_key
+                        stable_count = 1
             else:
-                last_candidate_id = ""
+                last_candidate_key = None
                 stable_count = 0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -464,14 +570,7 @@ class BoundaryGateway:
                             elif operation == "ai_chat.start_new_chat":
                                 app_name = str(validated["app"]).strip().lower()
                                 prev_ref = self._ai_chat.get_active_conversation(app_name)
-                                previous_id = (
-                                    str(prev_ref.conversation_id).strip()
-                                    if prev_ref is not None
-                                    and str(prev_ref.app).strip().lower() == app_name
-                                    and str(prev_ref.conversation_id).strip()
-                                    else ""
-                                )
-                                if not previous_id:
+                                if not self._is_valid_ai_ref(prev_ref, app_name):
                                     result = {
                                         "message": "Cannot verify previous active conversation identity; refusing to start new chat.",
                                         "dispatch_status": "NOT_DISPATCHED",
@@ -484,7 +583,7 @@ class BoundaryGateway:
                                         decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                                     else:
                                         active_ref, wait_err, was_cancelled = self._wait_for_new_ai_conversation(
-                                            app_name, previous_id, cancel_event=cancel_event
+                                            app_name, prev_ref, cancel_event=cancel_event
                                         )
                                         if active_ref is None:
                                             result = {
@@ -504,10 +603,15 @@ class BoundaryGateway:
                                             if len(self._bound_ai_convs) > 64:
                                                 oldest = min(self._bound_ai_convs, key=lambda k: self._bound_ai_convs[k][1])
                                                 self._bound_ai_convs.pop(oldest, None)
+                                            label = (
+                                                active_ref.destination_label()
+                                                if hasattr(active_ref, "destination_label")
+                                                else active_ref.conversation_id
+                                            )
                                             result = {
-                                                "message": f"Started new chat '{active_ref.title}' ({active_ref.conversation_id}).",
+                                                "message": f"Started new chat '{active_ref.title}' ({label}).",
                                                 "binding_id": bid,
-                                                "conversation": {"conversation_id": active_ref.conversation_id, "title": active_ref.title, "app": active_ref.app},
+                                                "conversation": self._serialize_ai_ref(active_ref),
                                                 "dispatch_status": "COMPLETED",
                                             }
                                             decision, reason, operation_ok = pol.decision.value, result["message"], True
@@ -570,19 +674,29 @@ class BoundaryGateway:
                         else:
                             bound_ref = bound_entry[0]
                             active_ref = self._ai_chat.get_active_conversation(app_name)
-                            if (
-                                active_ref is None
-                                or not str(active_ref.conversation_id).strip()
-                                or str(active_ref.conversation_id).strip() != str(bound_ref.conversation_id).strip()
-                                or str(active_ref.app).strip().lower() != app_name
-                            ):
-                                result = {"message": f"Destination conversation changed or unverifiable (expected id '{bound_ref.conversation_id}').", "dispatch_status": "NOT_DISPATCHED"}
+                            dest_label = (
+                                bound_ref.destination_label()
+                                if hasattr(bound_ref, "destination_label")
+                                else str(bound_ref.conversation_id)
+                            )
+                            if not self._ai_ref_matches(bound_ref, active_ref, app_name):
+                                result = {"message": f"Destination conversation changed or unverifiable (expected '{dest_label}').", "dispatch_status": "NOT_DISPATCHED"}
                                 decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                             else:
+                                extra_dest = ""
+                                if getattr(bound_ref, "origin", ""):
+                                    extra_dest += f"Origin: {bound_ref.origin}\n"
+                                if getattr(bound_ref, "tab_id", None) is not None:
+                                    extra_dest += f"Tab ID: {bound_ref.tab_id}\n"
+                                if getattr(bound_ref, "document_nonce", ""):
+                                    extra_dest += f"Document nonce: {bound_ref.document_nonce}\n"
+                                if getattr(bound_ref, "is_blank_new_chat", False):
+                                    extra_dest += "Chat state: verified blank new chat\n"
                                 envelope = (
                                     f"External AI chat submission\n"
                                     f"Provider: {app_name}\n"
-                                    f"Destination conversation ID: {bound_ref.conversation_id}\n"
+                                    f"{extra_dest}"
+                                    f"Destination conversation ID: {bound_ref.conversation_id or '(blank new chat)'}\n"
                                     f"Destination conversation title: {bound_ref.title}\n"
                                     f"Provenance: {prov}\n"
                                     f"Exact message:\n{prompt_text}"
@@ -596,7 +710,7 @@ class BoundaryGateway:
                                     target_summary=envelope,
                                 ))
                                 review_id = self._audit.log_external_review(
-                                    f"AI Chat ({app_name})", f"{bound_ref.title} [{bound_ref.conversation_id}]",
+                                    f"AI Chat ({app_name})", f"{bound_ref.title} [{dest_label}]",
                                     envelope, pol.decision.value,
                                     "approved-confirmation-complete" if pol.allowed else "blocked-or-denied",
                                 )
@@ -608,16 +722,11 @@ class BoundaryGateway:
                                     result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
                                     decision, reason, operation_ok = pol.decision.value, pol.reason, False
                                 else:
-                                    # Revalidate exact stable conversation ID immediately before dispatch.
+                                    # Revalidate exact destination identity immediately before dispatch.
                                     active_now = self._ai_chat.get_active_conversation(app_name)
-                                    if (
-                                        active_now is None
-                                        or not str(active_now.conversation_id).strip()
-                                        or str(active_now.conversation_id).strip() != str(bound_ref.conversation_id).strip()
-                                        or str(active_now.app).strip().lower() != app_name
-                                    ):
+                                    if not self._ai_ref_matches(bound_ref, active_now, app_name):
                                         self._audit.update_external_review_state(review_id, "ABORTED_TOCTOU", "destination-id-changed-before-submit")
-                                        result = {"message": f"Destination conversation changed before dispatch (expected id '{bound_ref.conversation_id}').", "dispatch_status": "NOT_DISPATCHED"}
+                                        result = {"message": f"Destination conversation changed before dispatch (expected '{dest_label}').", "dispatch_status": "NOT_DISPATCHED"}
                                         decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
                                     else:
                                         self._checkpoint("before_dispatch")
@@ -626,8 +735,16 @@ class BoundaryGateway:
                                             result = {"message": "Cancelled immediately before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
                                             decision, reason, operation_ok = "CANCELLED", result["message"], False
                                         else:
+                                            # Pre-invocation capability check (never retry on TypeError)
+                                            submit_fn = self._ai_chat.submit_prompt
+                                            sig_params = inspect.signature(submit_fn).parameters
+                                            submit_kwargs: dict[str, Any] = {}
+                                            if "expected_destination" in sig_params:
+                                                submit_kwargs["expected_destination"] = bound_ref
+                                            if "cancel_event" in sig_params:
+                                                submit_kwargs["cancel_event"] = cancel_event
                                             try:
-                                                ok_sub = bool(self._ai_chat.submit_prompt(app_name, prompt_text))
+                                                ok_sub = bool(submit_fn(app_name, prompt_text, **submit_kwargs))
                                             except Exception as sub_exc:
                                                 self._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-submit")
                                                 result = {"message": f"Outcome uncertain during submission: {sub_exc}", "dispatch_status": "UNCERTAIN"}

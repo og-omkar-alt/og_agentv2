@@ -245,4 +245,5 @@ def test_extension_boundaries_remain_strictly_scoped() -> None:
     assert set(manifest["host_permissions"]) == {
         "https://web.whatsapp.com/*",
         "https://mail.google.com/*",
+        "https://chatgpt.com/*",
     }

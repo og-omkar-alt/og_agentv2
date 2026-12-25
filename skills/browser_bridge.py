@@ -36,6 +36,14 @@ ALLOWED_BRIDGE_COMMANDS = frozenset(
         "whatsapp.download_group_media",
         "whatsapp.attach_file_draft",
         "gmail.search",
+        "ai_chat.get_active_conversation",
+        "ai_chat.list_conversations",
+        "ai_chat.open_app",
+        "ai_chat.start_new_chat",
+        "ai_chat.open_conversation",
+        "ai_chat.submit_prompt",
+        "ai_chat.wait_for_completion",
+        "ai_chat.verify_message_present",
     }
 )
 FORBIDDEN_SEND_COMMANDS = frozenset(

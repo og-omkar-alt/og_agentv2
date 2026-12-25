@@ -23,6 +23,25 @@ class ConversationRef:
     conversation_id: str
     title: str
     app: str
+    origin: str = ""
+    tab_id: int | None = None
+    document_nonce: str = ""
+    is_blank_new_chat: bool = False
+
+    def destination_label(self) -> str:
+        if self.is_blank_new_chat:
+            return f"blank-new-chat (tab={self.tab_id}, doc={self.document_nonce[:8]})"
+        return self.conversation_id
+
+    def to_expected_destination(self) -> dict[str, object]:
+        return {
+            "app": self.app,
+            "origin": self.origin,
+            "tab_id": self.tab_id,
+            "document_nonce": self.document_nonce,
+            "conversation_id": self.conversation_id,
+            "is_blank_new_chat": bool(self.is_blank_new_chat),
+        }
 
 
 @dataclass(frozen=True)
