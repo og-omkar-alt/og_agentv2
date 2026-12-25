@@ -236,3 +236,130 @@ def test_whatsapp_reddy_bms_unicode_normalization_and_stale_row_guard() -> None:
     assert "rowMatchesExpectedQuery" in wa_js
     assert "KeyboardEvent" not in wa_js
     assert "whatsapp.send" not in wa_js
+
+
+def test_chatgpt_submission_fails_closed_without_gateway_and_respects_cancel(tmp_path: Path) -> None:
+    import threading
+    from skills.ai_chat_bridge import run_chatgpt_to_gemini
+
+    ai = _FakeAIChat("Example Chat")
+    rep_no_gw = run_chatgpt_to_gemini(
+        ai,
+        prompt="Explain graphs",
+        target_conversation_title="Example Chat",
+        gateway=None,
+    )
+    assert not rep_no_gw.ok
+    assert ai.submitted == []
+
+    # Cancel after approval callback returns -> zero submissions, NOT_DISPATCHED
+    cancel = threading.Event()
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("code.exe", "Chrome"))
+
+    def _confirm_then_cancel(_req, _reason: str):
+        cancel.set()
+        return ConfirmOutcome(True, PolicyDecision.ALLOW_USER, "approved then cancelled")
+
+    pol = PolicyEngine(cfg, audit, privacy, confirm_callback=_confirm_then_cancel)
+    ai2 = _FakeAIChat("Example Chat")
+    gw = BoundaryGateway(tmp_path, audit, policy=pol, ai_chat_backend=ai2)
+    res = gw.execute(
+        {
+            "operation": "ai_chat.submit_prompt",
+            "params": {"app": "chatgpt", "expected_conversation": "__new_chat__", "prompt": "Hello"},
+        },
+        used_llm=False,
+        cancel_event=cancel,
+    )
+    assert not res["ok"] and res["decision"] == "CANCELLED"
+    assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+    assert ai2.submitted == []
+
+
+def test_instagram_like_cancel_after_approval_causes_zero_clicks(tmp_path: Path) -> None:
+    import threading
+
+    cancel = threading.Event()
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("code.exe", "Chrome"))
+
+    def _confirm_then_cancel(_req, _reason: str):
+        cancel.set()
+        return ConfirmOutcome(True, PolicyDecision.ALLOW_USER, "approved then cancelled")
+
+    pol = PolicyEngine(cfg, audit, privacy, confirm_callback=_confirm_then_cancel)
+    ig = _FakeIG(liked=False)
+    gw = BoundaryGateway(tmp_path, audit, policy=pol, instagram_backend=ig)
+    res = gw.execute(
+        {"operation": "instagram.like_reel", "params": {"expected_reel_id": "reel_42"}},
+        cancel_event=cancel,
+    )
+    assert not res["ok"] and res["decision"] == "CANCELLED"
+    assert res["results"]["dispatch_status"] == "NOT_DISPATCHED"
+    assert ig.clicks == 0
+
+
+def test_desktop_reveal_requires_approval_rejects_unc_and_daemon_schema_scope(tmp_path: Path) -> None:
+    from core.config_loader import LocalFinderSettings
+    from core.daemon import AgentDaemon
+    from core.file_index import LocalFileIndex
+    from skills.local_finder import LocalFinderSkill
+
+    sample = tmp_path / "notes.txt"
+    sample.write_text("hello", encoding="utf-8")
+    idx = LocalFileIndex(":memory:")
+    finder = LocalFinderSkill(
+        index=idx,
+        settings=LocalFinderSettings(ocr_enabled=False),
+        source_roots_provider=lambda: {"downloads": [tmp_path]},
+    )
+    finder.index_sources(["downloads"])
+
+    reveal_calls: list[str] = []
+    finder.reveal_in_explorer = lambda p: (reveal_calls.append(p) or type("R", (), {"ok": True, "message": "ok"})())  # type: ignore[assignment]
+
+    pol_deny, audit_deny = _policy(approve=False)
+    gw = BoundaryGateway(tmp_path, audit_deny, policy=pol_deny, local_finder=finder)
+    r_denied = gw.execute({"operation": "desktop.reveal_file", "params": {"path": str(sample.resolve())}})
+    assert not r_denied["ok"] and r_denied["decision"] == "DENY_USER"
+    assert reveal_calls == []
+
+    r_unc = gw.execute({"operation": "desktop.reveal_file", "params": {"path": r"\\server\share\secret.txt"}})
+    assert not r_unc["ok"] and r_unc["decision"] == "DENY_POLICY"
+    assert reveal_calls == []
+    idx.close()
+
+    # Real daemon registers desktop schemas, NOT unimplemented fake AI/Instagram schemas
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda *_: False,
+    )
+    try:
+        schemas = set(daemon.boundary_gateway._schemas.keys())
+        assert "desktop.reveal_file" in schemas
+        assert "desktop.open_app" in schemas
+        assert "desktop.focus_window" in schemas
+        assert "ai_chat.submit_prompt" not in schemas
+        assert "instagram.like_reel" not in schemas
+    finally:
+        daemon.shutdown()
+
+
+def test_architecture_no_direct_side_effect_bypasses() -> None:
+    controller_src = (PROJECT_ROOT / "core" / "controller.py").read_text(encoding="utf-8")
+    assert ".reveal_in_explorer(" not in controller_src
+
+    daemon_src = (PROJECT_ROOT / "core" / "daemon.py").read_text(encoding="utf-8")
+    assert "self.desktop_apps.open_app(" not in daemon_src
+    assert "self.desktop_apps.open_vscode_project(" not in daemon_src
+    assert "self.desktop_apps.focus_window(" not in daemon_src
+
+    ai_src = (PROJECT_ROOT / "skills" / "ai_chat_bridge.py").read_text(encoding="utf-8")
+    assert "backend.open_app(" not in ai_src
+    assert "backend.start_new_chat(" not in ai_src
+    assert "backend.open_conversation(" not in ai_src
+    assert "backend.submit_prompt(" not in ai_src
