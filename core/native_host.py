@@ -32,6 +32,7 @@ ALLOWED_NATIVE_COMMANDS = frozenset(
         "ai_chat.submit_prompt",
         "ai_chat.wait_for_completion",
         "ai_chat.verify_message_present",
+        "ai_chat.inspect_dom",
     }
 )
 

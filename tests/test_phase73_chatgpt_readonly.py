@@ -1,0 +1,256 @@
+"""Phase 7.3 regression tests for read-only ChatGPT identity & DOM inspection."""
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any
+
+import pytest
+
+from core.config_loader import BrowserBridgeSettings, load_policies
+from core.daemon import AgentDaemon
+from core.native_host import ALLOWED_NATIVE_COMMANDS
+from core.paths import PROJECT_ROOT
+from core.policy_engine import PolicyEngine
+from core.privacy_guard import ForegroundContext, PrivacyGuard
+from core.storage import AuditStore
+from skills.browser_bridge import ALLOWED_BRIDGE_COMMANDS, BrowserBridgeSkill
+
+
+class _FakeReadOnlyTransport:
+    def __init__(self, *, connected: bool = True, responses: dict[str, Any] | None = None) -> None:
+        self._connected = connected
+        self._responses: dict[str, Any] = responses if responses is not None else {
+            "ai_chat.get_active_conversation": {
+                "ok": True,
+                "origin": "https://chatgpt.com",
+                "tab_id": 42,
+                "document_nonce": "nonce-secret-should-not-print",
+                "conversation_id": "conv-abc-123456",
+                "is_blank_new_chat": False,
+                "title": "SECRET CONVERSATION TITLE",
+            },
+            "ai_chat.list_conversations": {
+                "ok": True,
+                "conversations": [
+                    {"conversation_id": "conv-1", "title": "PRIVATE TITLE 1"},
+                    {"conversation_id": "conv-2", "title": "PRIVATE TITLE 2"},
+                ],
+            },
+            "ai_chat.inspect_dom": {
+                "ok": True,
+                "origin": "https://chatgpt.com",
+                "tab_id": 42,
+                "document_nonce": "nonce-secret-should-not-print",
+                "selectors": {
+                    "prompt_textarea": True,
+                    "send_button": True,
+                    "message_author_role": True,
+                    "sidebar_links": True,
+                },
+                "sidebar_link_count": 2,
+            },
+        }
+        self.calls: list[tuple[str, dict[str, Any], float | None]] = []
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def send_command(
+        self,
+        cmd: str,
+        params: dict[str, Any],
+        timeout_sec: float | None = None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        self.calls.append((cmd, dict(params), timeout_sec))
+        val = self._responses.get(cmd, {"ok": False, "error": f"No mock for {cmd}"})
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+
+def _make_skill(transport: _FakeReadOnlyTransport) -> BrowserBridgeSkill:
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("chrome.exe", "ChatGPT"))
+    policy = PolicyEngine(cfg, audit, privacy)
+    settings = BrowserBridgeSettings(enabled=True, port=0)
+    return BrowserBridgeSkill(policy=policy, settings=settings, transport=transport)
+
+
+def test_allowlists_include_inspect_dom_consistently() -> None:
+    ext_dir = PROJECT_ROOT / "extensions" / "browser_bridge"
+    bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+    cg_js = (ext_dir / "chatgpt_content.js").read_text(encoding="utf-8")
+    assert "ai_chat.inspect_dom" in ALLOWED_NATIVE_COMMANDS
+    assert "ai_chat.inspect_dom" in ALLOWED_BRIDGE_COMMANDS
+    assert '"ai_chat.inspect_dom"' in bg_js
+    assert '"ai_chat.inspect_dom"' in cg_js
+
+
+def test_readonly_check_valid_existing_conversation_and_no_leakage() -> None:
+    t = _FakeReadOnlyTransport()
+    skill = _make_skill(t)
+    ok, report = skill.chatgpt_readonly_check()
+    assert ok is True
+    assert "Native Messaging connected: True" in report
+    assert "Origin valid (https://chatgpt.com): True" in report
+    assert "Tab ID valid: True (42)" in report
+    assert "Document nonce present: True" in report
+    assert "Conversation state: existing-conversation" in report
+    assert "Conversation ID present: True" in report
+    assert "Conversation listing count: 2" in report
+    assert "#prompt-textarea: True" in report
+    assert 'button[data-testid="send-button"]: True' in report
+    assert "[data-message-author-role]: True" in report
+    assert 'nav a[href*="/c/"]: True (count=2)' in report
+
+    # Zero leakage of titles, IDs, or nonce values
+    assert "SECRET CONVERSATION TITLE" not in report
+    assert "PRIVATE TITLE 1" not in report
+    assert "nonce-secret-should-not-print" not in report
+    assert "conv-abc-123456" not in report
+
+    # Exact commands, params, timeouts, and zero submit/navigation calls
+    assert t.calls == [
+        ("ai_chat.get_active_conversation", {"app": "chatgpt"}, 10.0),
+        ("ai_chat.list_conversations", {"app": "chatgpt", "query": ""}, 10.0),
+        ("ai_chat.inspect_dom", {"app": "chatgpt"}, 10.0),
+    ]
+
+
+def test_readonly_check_blank_new_chat_and_empty_listing() -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.get_active_conversation"] = {
+        "ok": True,
+        "origin": "https://chatgpt.com",
+        "tab_id": 7,
+        "document_nonce": "nonce-blank-1",
+        "conversation_id": "",
+        "is_blank_new_chat": True,
+    }
+    t._responses["ai_chat.list_conversations"] = {"ok": True, "conversations": []}
+    t._responses["ai_chat.inspect_dom"] = {
+        "ok": True,
+        "origin": "https://chatgpt.com",
+        "tab_id": 7,
+        "document_nonce": "nonce-blank-1",
+        "selectors": {
+            "prompt_textarea": True,
+            "send_button": False,
+            "message_author_role": False,
+            "sidebar_links": False,
+        },
+        "sidebar_link_count": 0,
+    }
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is True
+    assert "Conversation state: blank-new-chat" in report
+    assert "Conversation listing count: 0" in report
+    assert 'button[data-testid="send-button"]: False' in report
+
+
+@pytest.mark.parametrize(
+    "bad_ident",
+    [
+        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 0, "document_nonce": "n", "conversation_id": "c1", "is_blank_new_chat": False},
+        {"ok": True, "origin": "https://chatgpt.com", "tab_id": 5, "document_nonce": "", "conversation_id": "c1", "is_blank_new_chat": False},
+        {"ok": True, "origin": "https://evil.example", "tab_id": 5, "document_nonce": "n", "conversation_id": "c1", "is_blank_new_chat": False},
+        {"ok": False, "error": "Ambiguous ChatGPT tabs: found 2 open tabs."},
+    ],
+)
+def test_readonly_check_fails_closed_on_bad_identity_or_ambiguity(bad_ident: dict[str, Any]) -> None:
+    t = _FakeReadOnlyTransport()
+    t._responses["ai_chat.get_active_conversation"] = bad_ident
+    ok, report = _make_skill(t).chatgpt_readonly_check()
+    assert ok is False
+    assert "FAILED" in report
+    assert not any(c in ("ai_chat.list_conversations", "ai_chat.inspect_dom") for c, _, _ in t.calls)
+
+
+def test_readonly_check_disconnected_and_failed_response() -> None:
+    t_off = _FakeReadOnlyTransport(connected=False)
+    ok_off, rep_off = _make_skill(t_off).chatgpt_readonly_check()
+    assert ok_off is False
+    assert "not connected" in rep_off.lower()
+    assert t_off.calls == []
+
+    t_err = _FakeReadOnlyTransport(connected=True)
+    t_err._responses["ai_chat.inspect_dom"] = RuntimeError("Bridge timeout token=secretval999")
+    ok_err, rep_err = _make_skill(t_err).chatgpt_readonly_check()
+    assert ok_err is False
+    assert "secretval999" not in rep_err
+
+
+def test_daemon_chatgpt_readonly_check_cli_and_help() -> None:
+    t = _FakeReadOnlyTransport()
+    daemon = AgentDaemon(
+        settings_path=PROJECT_ROOT / "config" / "settings.yaml",
+        policies_path=PROJECT_ROOT / "config" / "policies.yaml",
+        confirm_callback=lambda *_: False,
+        browser_transport=t,
+    )
+    try:
+        assert "chatgpt-readonly-check" in daemon.handle_command("help")
+        out = daemon.handle_command("chatgpt-readonly-check")
+        assert "Status: OK (read-only verification passed; zero prompts submitted)" in out
+        schemas = set(daemon.boundary_gateway._schemas.keys())
+        assert not any(n.startswith("ai_chat.") for n in schemas)
+        assert not any(n.startswith("instagram.") for n in schemas)
+    finally:
+        daemon.shutdown()
+
+
+def test_chatgpt_content_js_inspect_dom_via_node() -> None:
+    script_path = PROJECT_ROOT / "extensions" / "browser_bridge" / "chatgpt_content.js"
+    harness = rf"""
+const fs = require('fs');
+const vm = require('vm');
+let listener = null;
+const ctx = {{
+  window: {{
+    location: {{ origin: 'https://chatgpt.com', pathname: '/c/convTest12345' }},
+    getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}),
+    HTMLTextAreaElement: function HTMLTextAreaElement() {{}},
+  }},
+  document: {{
+    title: 'SECRET PAGE TITLE',
+    querySelector(sel) {{
+      if (sel === '#prompt-textarea') return {{ id: 'prompt-textarea' }};
+      if (sel === '[data-message-author-role]') return {{ innerText: 'SECRET MESSAGE BODY' }};
+      return null;
+    }},
+    querySelectorAll(sel) {{
+      if (sel === 'nav a[href*="/c/"]') return Array.from({{ length: 65 }}, (_, i) => ({{ textContent: 'PRIVATE-' + i }}));
+      return [];
+    }},
+  }},
+  Event: function Event(t) {{ this.type = t; }},
+  InputEvent: function InputEvent(t) {{ this.type = t; }},
+  crypto: require('crypto').webcrypto,
+  chrome: {{ runtime: {{ onMessage: {{ addListener(fn) {{ listener = fn; }} }} }} }},
+  setTimeout, clearTimeout, Date, console,
+}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'), ctx);
+listener({{ cmd: 'ai_chat.inspect_dom', params: {{}} }}, null, (res) => {{
+  console.log(JSON.stringify(res));
+}});
+"""
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True, timeout=10)
+    data = json.loads(proc.stdout)
+    assert data["ok"] is True
+    assert data["origin"] == "https://chatgpt.com"
+    assert data["selectors"] == {
+        "prompt_textarea": True,
+        "send_button": False,
+        "message_author_role": True,
+        "sidebar_links": True,
+    }
+    assert data["sidebar_link_count"] == 50  # bounded
+    dumped = json.dumps(data)
+    assert "SECRET MESSAGE BODY" not in dumped
+    assert "SECRET PAGE TITLE" not in dumped
+    assert "PRIVATE-" not in dumped

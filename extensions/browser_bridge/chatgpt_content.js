@@ -21,6 +21,7 @@
     "ai_chat.submit_prompt",
     "ai_chat.wait_for_completion",
     "ai_chat.verify_message_present",
+    "ai_chat.inspect_dom",
   ]);
   const CONVERSATION_PATH_RE = /^\/c\/([A-Za-z0-9_-]{8,128})(?:\/|$)/;
 
@@ -505,6 +506,24 @@
     return { ok: true, present };
   }
 
+  function handleInspectDom() {
+    assertOrigin();
+    const sidebarLinks = document.querySelectorAll('nav a[href*="/c/"]');
+    const sidebarCount = Math.min(sidebarLinks.length, 50);
+    return {
+      ok: true,
+      origin: CHATGPT_ORIGIN,
+      document_nonce: DOCUMENT_NONCE,
+      selectors: {
+        prompt_textarea: Boolean(document.querySelector("#prompt-textarea")),
+        send_button: Boolean(document.querySelector('button[data-testid="send-button"]')),
+        message_author_role: Boolean(document.querySelector("[data-message-author-role]")),
+        sidebar_links: sidebarCount > 0,
+      },
+      sidebar_link_count: sidebarCount,
+    };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object" || !ALLOWED_COMMANDS.has(msg.cmd)) {
       return false;
@@ -529,6 +548,8 @@
           return await handleWaitForCompletion(params);
         case "ai_chat.verify_message_present":
           return handleVerifyMessagePresent(params);
+        case "ai_chat.inspect_dom":
+          return handleInspectDom();
         default:
           return { ok: false, error: `Unsupported ChatGPT command: ${String(msg.cmd)}` };
       }

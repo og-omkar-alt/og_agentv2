@@ -383,6 +383,7 @@ class AgentDaemon:
                 "  run <id> [--shadow]   - Run a deterministic YAML workflow\n"
                 "  status                - Show active modes, hook counters, index & Phase 3 status\n"
                 "  bridge-ping           - Send Native Messaging ping to connected browser extension\n"
+                "  chatgpt-readonly-check- Read-only ChatGPT identity & DOM selector check\n"
                 "  logs [n]              - Show last n audit log entries (default 10)\n"
                 "  test-ask              - Test PolicyEngine ASK flow\n"
                 "  test-deny             - Test PolicyEngine DENY flow\n"
@@ -796,6 +797,10 @@ class AgentDaemon:
             if ok:
                 return "Browser bridge ping: PONG"
             return f"Browser bridge ping: FAILED — {detail}"
+
+        if cmd == "chatgpt-readonly-check":
+            _ok, report = self.browser_bridge.chatgpt_readonly_check()
+            return report
 
         if cmd == "logs":
             limit = int(args[0]) if args and args[0].isdigit() else 10

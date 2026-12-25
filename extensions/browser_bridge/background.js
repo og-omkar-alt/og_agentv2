@@ -23,6 +23,7 @@ const ALLOWED_COMMANDS = new Set([
   "ai_chat.submit_prompt",
   "ai_chat.wait_for_completion",
   "ai_chat.verify_message_present",
+  "ai_chat.inspect_dom",
 ]);
 
 const CHATGPT_ORIGIN = "https://chatgpt.com";
@@ -402,6 +403,7 @@ const CHATGPT_BOUND_COMMANDS = new Set([
   "ai_chat.submit_prompt",
   "ai_chat.wait_for_completion",
   "ai_chat.verify_message_present",
+  "ai_chat.inspect_dom",
 ]);
 
 async function resolveChatGPTTab(cmd, params) {
@@ -489,7 +491,8 @@ async function handleChatGPTCommand(id, cmd, params) {
       cmd === "ai_chat.start_new_chat" ||
       cmd === "ai_chat.open_conversation" ||
       cmd === "ai_chat.open_app" ||
-      cmd === "ai_chat.submit_prompt")
+      cmd === "ai_chat.submit_prompt" ||
+      cmd === "ai_chat.inspect_dom")
   ) {
     out.tab_id = tab.id;
     out.origin = CHATGPT_ORIGIN;
