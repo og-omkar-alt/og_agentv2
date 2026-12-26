@@ -15,7 +15,19 @@ const ALLOWED_COMMANDS = new Set([
   "whatsapp.download_group_media",
   "whatsapp.attach_file_draft",
   "gmail.search",
+  "ai_chat.get_active_conversation",
+  "ai_chat.list_conversations",
+  "ai_chat.open_app",
+  "ai_chat.start_new_chat",
+  "ai_chat.open_conversation",
+  "ai_chat.submit_prompt",
+  "ai_chat.wait_for_completion",
+  "ai_chat.verify_message_present",
+  "ai_chat.inspect_dom",
 ]);
+
+const CHATGPT_ORIGIN = "https://chatgpt.com";
+const CHATGPT_URL_PREFIX = "https://chatgpt.com/";
 
 let nativePort = null;
 let keepaliveTimer = null;
@@ -105,6 +117,7 @@ function scriptFileForCommand(cmd) {
   if (typeof cmd !== "string") return null;
   if (cmd.startsWith("whatsapp.")) return "whatsapp_content.js";
   if (cmd.startsWith("gmail.")) return "gmail_content.js";
+  if (cmd.startsWith("ai_chat.")) return "chatgpt_content.js";
   return null;
 }
 
@@ -386,6 +399,115 @@ async function findOrOpenWhatsAppTab(focusTab) {
   return { tab, blindSpot: false };
 }
 
+const CHATGPT_BOUND_COMMANDS = new Set([
+  "ai_chat.submit_prompt",
+  "ai_chat.wait_for_completion",
+  "ai_chat.verify_message_present",
+  "ai_chat.inspect_dom",
+]);
+
+async function resolveChatGPTTab(cmd, params) {
+  const expectedTabId = params?.expected_destination?.tab_id ?? params?.tab_id ?? null;
+  const hasExplicitTabId = Number.isInteger(expectedTabId) && expectedTabId > 0;
+  const requiresExplicitTab = CHATGPT_BOUND_COMMANDS.has(cmd);
+
+  if (requiresExplicitTab && !hasExplicitTabId) {
+    return {
+      tab: null,
+      blindSpot: false,
+      error: `Destination-bound command '${cmd}' requires an explicit positive expected_destination.tab_id.`,
+    };
+  }
+
+  const tabs = await chrome.tabs.query({ url: `${CHATGPT_URL_PREFIX}*` });
+  const nonIncognito = tabs.filter(
+    (t) => !t.incognito && typeof t.url === "string" && t.url.startsWith(CHATGPT_URL_PREFIX)
+  );
+
+  if (hasExplicitTabId) {
+    const exact = nonIncognito.find((t) => t.id === expectedTabId);
+    if (exact) return { tab: exact, blindSpot: false, error: "" };
+    if (tabs.some((t) => t.incognito && t.id === expectedTabId)) {
+      return { tab: null, blindSpot: true, error: "Privacy blind spot: incognito ChatGPT tab blocked." };
+    }
+    return { tab: null, blindSpot: false, error: `Expected ChatGPT tab ${expectedTabId} not found or changed origin.` };
+  }
+
+  if (nonIncognito.length === 1) {
+    return { tab: nonIncognito[0], blindSpot: false, error: "" };
+  }
+  if (nonIncognito.length > 1) {
+    return {
+      tab: null,
+      blindSpot: false,
+      error: `Ambiguous ChatGPT tabs: found ${nonIncognito.length} open tabs. Close extra tabs or bind a specific tab_id.`,
+    };
+  }
+  if (tabs.some((t) => t.incognito)) {
+    return { tab: null, blindSpot: true, error: "Privacy blind spot: incognito ChatGPT tab blocked." };
+  }
+  if (cmd === "ai_chat.open_app") {
+    const created = await chrome.tabs.create({ url: `${CHATGPT_ORIGIN}/`, active: true });
+    await waitForTabComplete(created.id, 10000);
+    return { tab: created, blindSpot: false, error: "" };
+  }
+  return { tab: null, blindSpot: false, error: "No open https://chatgpt.com/ tab found." };
+}
+
+async function handleChatGPTCommand(id, cmd, params) {
+  const safeParams = params && typeof params === "object" ? params : {};
+  const { tab, blindSpot, error } = await resolveChatGPTTab(cmd, safeParams);
+  if (blindSpot) {
+    nativePort.postMessage({
+      id,
+      ok: false,
+      blind_spot: true,
+      incognito: true,
+      not_dispatched: true,
+      error,
+    });
+    return;
+  }
+  if (!tab || !tab.id) {
+    nativePort.postMessage({
+      id,
+      ok: false,
+      not_dispatched: true,
+      error: error || "ChatGPT tab unavailable.",
+    });
+    return;
+  }
+  if (cmd === "ai_chat.open_app") {
+    try {
+      await chrome.tabs.update(tab.id, { active: true });
+    } catch (_e) {}
+  }
+  const resp = await sendToTabWithRetry(tab.id, { cmd, params: safeParams }, 6, 250);
+  const out = resp && typeof resp === "object" ? { ...resp } : { ok: false, error: "No response from ChatGPT tab." };
+  // Attach authoritative tab_id from Chrome host (never trusted from DOM)
+  if (
+    out.ok &&
+    (cmd === "ai_chat.get_active_conversation" ||
+      cmd === "ai_chat.start_new_chat" ||
+      cmd === "ai_chat.open_conversation" ||
+      cmd === "ai_chat.open_app" ||
+      cmd === "ai_chat.submit_prompt" ||
+      cmd === "ai_chat.inspect_dom")
+  ) {
+    out.tab_id = tab.id;
+    out.origin = CHATGPT_ORIGIN;
+  }
+  if (out.ok && cmd === "ai_chat.list_conversations") {
+    if (safeParams.count_only === true) {
+      out.tab_id = tab.id;
+      out.origin = CHATGPT_ORIGIN;
+    } else if (Array.isArray(out.conversations)) {
+      out.conversations = out.conversations.map((c) => ({ ...c, tab_id: tab.id, origin: CHATGPT_ORIGIN }));
+    }
+  }
+  nativePort.postMessage({ id, ...out });
+}
+
 async function handleDaemonMessage(msg) {
   if (!msg || typeof msg !== "object" || !msg.id) return;
   const { id, cmd, params } = msg;
@@ -406,6 +528,11 @@ async function handleDaemonMessage(msg) {
 
   if (cmd === "gmail.search") {
     await handleGmailSearch(id, params || {});
+    return;
+  }
+
+  if (cmd.startsWith("ai_chat.")) {
+    await handleChatGPTCommand(id, cmd, params || {});
     return;
   }
 

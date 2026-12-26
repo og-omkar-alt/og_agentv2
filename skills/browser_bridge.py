@@ -36,6 +36,15 @@ ALLOWED_BRIDGE_COMMANDS = frozenset(
         "whatsapp.download_group_media",
         "whatsapp.attach_file_draft",
         "gmail.search",
+        "ai_chat.get_active_conversation",
+        "ai_chat.list_conversations",
+        "ai_chat.open_app",
+        "ai_chat.start_new_chat",
+        "ai_chat.open_conversation",
+        "ai_chat.submit_prompt",
+        "ai_chat.wait_for_completion",
+        "ai_chat.verify_message_present",
+        "ai_chat.inspect_dom",
     }
 )
 FORBIDDEN_SEND_COMMANDS = frozenset(
@@ -110,9 +119,20 @@ class BrowserTransport(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _clean_dom_text(raw: Any, max_len: int = 200) -> str:
-    txt = _CTRL_CHARS_RE.sub(" ", str(raw or ""))
+import unicodedata
+
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+")
+
+
+def _normalize_match_text(raw: Any, max_len: int = 200) -> str:
+    txt = unicodedata.normalize("NFKC", str(raw or ""))
+    txt = _INVISIBLE_UNICODE_RE.sub("", txt).replace("\u00a0", " ")
+    txt = _CTRL_CHARS_RE.sub(" ", txt)
     return _WS_RE.sub(" ", txt).strip()[:max_len]
+
+
+def _clean_dom_text(raw: Any, max_len: int = 200) -> str:
+    return _normalize_match_text(raw, max_len=max_len)
 
 
 def is_dom_privacy_blind_spot(text: str, sender: str = "") -> tuple[bool, str]:
@@ -232,8 +252,8 @@ def _clean_group_query(raw: str) -> str:
 
 def verify_alias_in_user_prompt(recipient_alias: str, user_prompt: str) -> bool:
     """Strict Parameter Binding: the target alias MUST appear word-bounded in the trusted user prompt."""
-    alias = _clean_dom_text(recipient_alias, max_len=60).lower()
-    prompt_low = (user_prompt or "").lower()
+    alias = _normalize_match_text(recipient_alias, max_len=60).lower()
+    prompt_low = _normalize_match_text(user_prompt or "", max_len=4000).lower()
     if len(alias) < 2 or not prompt_low:
         return False
     return re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", prompt_low) is not None
@@ -249,7 +269,7 @@ def filter_bound_whatsapp_chats(
 
     Prevents the LLM or DOM injection from substituting an unrelated chat name.
     """
-    alias_clean = _clean_dom_text(recipient_alias, max_len=60).lower()
+    alias_clean = _normalize_match_text(recipient_alias, max_len=60).lower()
     if not alias_clean:
         return []
     if used_llm and not verify_alias_in_user_prompt(alias_clean, original_user_prompt):
@@ -258,7 +278,7 @@ def filter_bound_whatsapp_chats(
     alias_pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias_clean)}(?![A-Za-z0-9])", re.IGNORECASE)
     matched: list[WebWhatsAppChat] = []
     for chat in chats:
-        dn = chat.display_name.strip()
+        dn = _normalize_match_text(chat.display_name, max_len=80)
         dn_low = dn.lower()
         if dn_low == alias_clean or alias_pat.search(dn):
             matched.append(chat)
@@ -535,7 +555,16 @@ class LocalBrowserBridgeServer:
                         "error": f"Browser bridge timed out after {wait_sec:.0f}s.",
                     }
                 ev.wait(timeout=min(0.05, remaining))
-            return box[0] if box else {"ok": False, "error": "Empty browser bridge response."}
+            if not box:
+                return {"ok": False, "error": "Empty browser bridge response."}
+            raw_resp = box[0]
+            if not isinstance(raw_resp, dict):
+                return {"ok": False, "error": "Invalid browser bridge response envelope."}
+            if "id" in raw_resp:
+                if raw_resp.get("id") != req_id:
+                    return {"ok": False, "error": "Browser bridge response ID mismatch."}
+                return {k: v for k, v in raw_resp.items() if k != "id"}
+            return dict(raw_resp)
         except Exception as exc:
             return {"ok": False, "error": f"Browser bridge IPC failed: {exc}"}
         finally:
@@ -615,6 +644,150 @@ class BrowserBridgeSkill:
     def stop(self) -> None:
         if self._owned_server is not None:
             self._owned_server.stop()
+
+    def ping(self, timeout_sec: float = 5.0) -> tuple[bool, str]:
+        """Send a read-only Native Messaging ping over the existing transport."""
+        if not self._settings.enabled:
+            return False, "Browser bridge is disabled."
+        if not self._transport.is_connected:
+            return False, "Browser bridge extension is not connected."
+        bounded = max(1.0, min(float(timeout_sec), 5.0))
+        try:
+            resp = self._transport.send_command("ping", {}, timeout_sec=bounded)
+        except Exception as exc:
+            msg = redact_audit_summary(str(exc))[:160] or "Transport error."
+            return False, msg
+        if isinstance(resp, dict) and resp.get("ok") is True and resp.get("pong") is True:
+            return True, "PONG"
+        raw_err = resp.get("error") if isinstance(resp, dict) else "Invalid ping response."
+        safe_err = redact_audit_summary(str(raw_err or "Invalid ping response."))[:160]
+        return False, safe_err
+
+    def chatgpt_readonly_check(self, timeout_sec: float = 10.0) -> tuple[bool, str]:
+        """Run strictly read-only ChatGPT identity, listing count, and DOM selector checks."""
+        bounded = max(1.0, min(float(timeout_sec), 10.0))
+        connected = self.is_connected
+        lines = [
+            f"Native Messaging connected: {connected}",
+        ]
+        if not self._settings.enabled:
+            lines.append("Status: FAILED — Browser bridge is disabled.")
+            return False, "\n".join(lines)
+        if not connected:
+            lines.append("Status: FAILED — Browser bridge extension is not connected.")
+            return False, "\n".join(lines)
+
+        def _safe_send(cmd: str, params: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+            try:
+                r = self._transport.send_command(cmd, params, timeout_sec=bounded)
+            except Exception as exc:
+                return None, redact_audit_summary(str(exc))[:160] or "Transport error."
+            if not isinstance(r, dict) or r.get("ok") is not True:
+                err = r.get("error") if isinstance(r, dict) else "Invalid bridge response."
+                return None, redact_audit_summary(str(err or "Command failed."))[:160]
+            return r, ""
+
+        # A. Minimal active conversation identity summary (exact schema, no conversation_id or title)
+        ident, err_a = _safe_send(
+            "ai_chat.get_active_conversation",
+            {"app": "chatgpt", "identity_summary_only": True},
+        )
+        if ident is None:
+            lines.append(f"Active ChatGPT tab: FAILED — {err_a}")
+            return False, "\n".join(lines)
+
+        expected_ident_keys = {"ok", "origin", "document_nonce", "is_blank_new_chat", "tab_id"}
+        if set(ident.keys()) != expected_ident_keys:
+            lines.append("Active ChatGPT tab: FAILED — Unexpected or missing fields in identity summary response.")
+            return False, "\n".join(lines)
+
+        origin = str(ident.get("origin") or "").strip()
+        tab_id = ident.get("tab_id")
+        doc_nonce = str(ident.get("document_nonce") or "").strip()
+        nonce_present = bool(doc_nonce)
+        is_blank_raw = ident.get("is_blank_new_chat")
+        is_blank_ok = type(is_blank_raw) is bool
+        origin_ok = origin == "https://chatgpt.com"
+        tab_ok = isinstance(tab_id, int) and not isinstance(tab_id, bool) and tab_id > 0
+
+        lines.extend([
+            "Active ChatGPT tab: FOUND",
+            f"Origin valid (https://chatgpt.com): {origin_ok}",
+            f"Tab ID valid: {tab_ok} ({tab_id if tab_ok else 'invalid'})",
+            f"Document nonce present: {nonce_present}",
+            f"Conversation state: {('blank-new-chat' if is_blank_raw else 'existing-conversation') if is_blank_ok else 'invalid'}",
+        ])
+        if not (origin_ok and tab_ok and nonce_present and is_blank_ok):
+            lines.append("Status: FAILED — Incomplete or invalid ChatGPT destination identity.")
+            return False, "\n".join(lines)
+
+        # B. Strictly count-only conversation listing (exact schema, pinned to captured tab_id)
+        listed, err_b = _safe_send(
+            "ai_chat.list_conversations",
+            {"app": "chatgpt", "query": "", "count_only": True, "tab_id": tab_id},
+        )
+        if listed is None:
+            lines.append(f"Conversation listing: FAILED — {err_b}")
+            return False, "\n".join(lines)
+        expected_list_keys = {"ok", "origin", "tab_id", "conversation_count"}
+        if set(listed.keys()) != expected_list_keys:
+            lines.append("Conversation listing: FAILED — Unexpected or missing fields in count-only response.")
+            return False, "\n".join(lines)
+        if str(listed.get("origin") or "").strip() != "https://chatgpt.com":
+            lines.append("Conversation listing: FAILED — Origin mismatch.")
+            return False, "\n".join(lines)
+        listed_tab_id = listed.get("tab_id")
+        if not (isinstance(listed_tab_id, int) and not isinstance(listed_tab_id, bool) and listed_tab_id == tab_id):
+            lines.append("Conversation listing: FAILED — Tab ID mismatch during listing.")
+            return False, "\n".join(lines)
+        conv_count = listed.get("conversation_count")
+        if not (isinstance(conv_count, int) and not isinstance(conv_count, bool) and 0 <= conv_count <= 50):
+            lines.append("Conversation listing: FAILED — Invalid conversation count.")
+            return False, "\n".join(lines)
+        lines.append(f"Conversation listing count: {conv_count}")
+
+        # C. Read-only DOM selector availability (exact schema, pinned to captured tab_id)
+        dom, err_c = _safe_send("ai_chat.inspect_dom", {"app": "chatgpt", "tab_id": tab_id})
+        if dom is None:
+            lines.append(f"DOM inspection: FAILED — {err_c}")
+            return False, "\n".join(lines)
+        expected_dom_keys = {"ok", "origin", "document_nonce", "tab_id", "selectors", "sidebar_link_count"}
+        if set(dom.keys()) != expected_dom_keys:
+            lines.append("DOM inspection: FAILED — Unexpected or missing fields in DOM inspection response.")
+            return False, "\n".join(lines)
+        if str(dom.get("origin") or "").strip() != "https://chatgpt.com":
+            lines.append("DOM inspection: FAILED — Origin mismatch.")
+            return False, "\n".join(lines)
+        dom_tab_id = dom.get("tab_id")
+        if not (isinstance(dom_tab_id, int) and not isinstance(dom_tab_id, bool) and dom_tab_id == tab_id):
+            lines.append("DOM inspection: FAILED — Tab ID mismatch during inspection.")
+            return False, "\n".join(lines)
+        dom_nonce = str(dom.get("document_nonce") or "").strip()
+        if not dom_nonce or dom_nonce != doc_nonce:
+            lines.append("DOM inspection: FAILED — Document nonce missing or changed during inspection.")
+            return False, "\n".join(lines)
+        selectors = dom.get("selectors")
+        required_keys = {"prompt_textarea", "send_button", "message_author_role", "sidebar_links"}
+        if (
+            not isinstance(selectors, dict)
+            or set(selectors.keys()) != required_keys
+            or not all(type(selectors[k]) is bool for k in required_keys)
+        ):
+            lines.append("DOM inspection: FAILED — Invalid, missing, or unexpected selector availability flags.")
+            return False, "\n".join(lines)
+        sidebar_count = dom.get("sidebar_link_count")
+        if not (isinstance(sidebar_count, int) and not isinstance(sidebar_count, bool) and sidebar_count >= 0):
+            lines.append("DOM inspection: FAILED — Invalid sidebar link count.")
+            return False, "\n".join(lines)
+        lines.extend([
+            "DOM selectors:",
+            f"  #prompt-textarea: {selectors['prompt_textarea']}",
+            f"  button[data-testid=\"send-button\"]: {selectors['send_button']}",
+            f"  [data-message-author-role]: {selectors['message_author_role']}",
+            f"  nav a[href*=\"/c/\"]: {selectors['sidebar_links']} (count={min(sidebar_count, 50)})",
+            "Status: OK (read-only verification passed; zero prompts submitted)",
+        ])
+        return True, "\n".join(lines)
 
     def search_gmail_web(
         self,

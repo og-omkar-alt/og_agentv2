@@ -11,7 +11,8 @@
   ],
   "host_permissions": [
     "https://web.whatsapp.com/*",
-    "https://mail.google.com/*"
+    "https://mail.google.com/*",
+    "https://chatgpt.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -32,6 +33,15 @@
       ],
       "js": [
         "gmail_content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "chatgpt_content.js"
       ],
       "run_at": "document_idle"
     }

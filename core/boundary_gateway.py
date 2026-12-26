@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -39,7 +40,7 @@ class OperationSchema:
         if set(raw) != {"name", "effects", "parameters", "driver"}:
             raise ValueError("schema has missing or extra fields")
         effects = raw["effects"]
-        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x in {"read_only_local", "read_only_web", "external_send", "file_write"} for x in effects):
+        if not isinstance(effects, (list, tuple)) or len(effects) != 1 or not all(isinstance(x, str) and x in {"read_only_local", "read_only_web", "external_send", "file_write", "os_state", "ui_input"} for x in effects):
             raise ValueError("operation must declare exactly one effect class")
         params = raw["parameters"]
         if not isinstance(params, (list, tuple)):
@@ -147,7 +148,7 @@ class BoundaryGateway:
                  browser_driver: BrowserGatewayDriver | None = None, policy=None,
                  memory_path: str | Path | None = None,
                  planner_endpoint: str = "http://127.0.0.1:11434", planner_model: str = "qwen3:4b",
-                 local_finder=None):
+                 local_finder=None, ai_chat_backend=None, instagram_backend=None, desktop_apps=None):
         self._root = Path(root).resolve()
         self._audit = audit
         self._kill = kill_switch or KillSwitch()
@@ -163,16 +164,220 @@ class BoundaryGateway:
         self._browser = browser_driver
         self._bound: dict[str, BoundChat] = {}
         self._bound_created: dict[str, float] = {}
+        self._bound_ai_convs: dict[str, tuple[Any, float]] = {}
         self._policy = policy
         self._memory = MemoryStore(memory_path or (self._root / ".agent_memory.json"))
         self._local_finder = local_finder
+        self._ai_chat = ai_chat_backend
+        self._instagram = instagram_backend
+        self._desktop = desktop_apps
         if browser_driver is not None:
             self._schemas.update({
                 "web_whatsapp.search_chats": OperationSchema.load({"name": "web_whatsapp.search_chats", "effects": ["read_only_web"], "driver": "browser_bridge", "parameters": [{"name": "alias", "kind": "string", "max_length": 60}]}),
                 "web_whatsapp.fill_draft": OperationSchema.load({"name": "web_whatsapp.fill_draft", "effects": ["external_send"], "driver": "browser_bridge", "parameters": [{"name": "bound_id", "kind": "string", "max_length": 64}, {"name": "message", "kind": "string", "max_length": 1000}]}),
                 "web_gmail.search": GMAIL_SEARCH_SCHEMA,
             })
+        if ai_chat_backend is not None:
+            self._schemas.update({
+                "ai_chat.list_conversations": OperationSchema.load({"name": "ai_chat.list_conversations", "effects": ["read_only_web"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}, {"name": "query", "kind": "string", "max_length": 160}]}),
+                "ai_chat.open_app": OperationSchema.load({"name": "ai_chat.open_app", "effects": ["os_state"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}]}),
+                "ai_chat.start_new_chat": OperationSchema.load({"name": "ai_chat.start_new_chat", "effects": ["ui_input"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}]}),
+                "ai_chat.open_conversation": OperationSchema.load({"name": "ai_chat.open_conversation", "effects": ["ui_input"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}, {"name": "conversation_id", "kind": "string", "max_length": 160}, {"name": "title", "kind": "string", "max_length": 160}]}),
+                "ai_chat.submit_prompt": OperationSchema.load({"name": "ai_chat.submit_prompt", "effects": ["external_send"], "driver": "ai_chat", "parameters": [{"name": "app", "kind": "string", "max_length": 32}, {"name": "binding_id", "kind": "string", "max_length": 64}, {"name": "prompt", "kind": "string", "max_length": 16000}, {"name": "provenance", "kind": "string", "max_length": 240, "required": False}]}),
+            })
+        if instagram_backend is not None:
+            self._schemas.update({
+                "instagram.open_app": OperationSchema.load({"name": "instagram.open_app", "effects": ["os_state"], "driver": "instagram", "parameters": []}),
+                "instagram.open_reels": OperationSchema.load({"name": "instagram.open_reels", "effects": ["ui_input"], "driver": "instagram", "parameters": []}),
+                "instagram.inspect_reel": OperationSchema.load({"name": "instagram.inspect_reel", "effects": ["read_only_web"], "driver": "instagram", "parameters": []}),
+                "instagram.like_reel": OperationSchema.load({"name": "instagram.like_reel", "effects": ["ui_input"], "driver": "instagram", "parameters": [{"name": "expected_reel_id", "kind": "string", "max_length": 120}, {"name": "context", "kind": "string", "max_length": 400, "required": False}]}),
+            })
+        if desktop_apps is not None:
+            self._schemas.update({
+                "desktop.list_windows": OperationSchema.load({"name": "desktop.list_windows", "effects": ["read_only_local"], "driver": "desktop", "parameters": []}),
+                "desktop.open_app": OperationSchema.load({"name": "desktop.open_app", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "app_name", "kind": "string", "max_length": 120}, {"name": "arg", "kind": "string", "max_length": 512, "required": False}]}),
+                "desktop.open_file": OperationSchema.load({"name": "desktop.open_file", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]}),
+                "desktop.open_folder": OperationSchema.load({"name": "desktop.open_folder", "effects": ["os_state"], "driver": "desktop", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]}),
+                "desktop.focus_window": OperationSchema.load({"name": "desktop.focus_window", "effects": ["ui_input"], "driver": "desktop", "parameters": [{"name": "title_substring", "kind": "string", "max_length": 200}]}),
+            })
+        if local_finder is not None:
+            self._schemas["desktop.reveal_file"] = OperationSchema.load({"name": "desktop.reveal_file", "effects": ["os_state"], "driver": "desktop_reveal", "parameters": [{"name": "path", "kind": "string", "max_length": 512}]})
         self.__file_driver = _LocalFileDriver(self._root)
+
+    @staticmethod
+    def _is_valid_ai_ref(ref: Any, app_name: str) -> bool:
+        if ref is None or str(getattr(ref, "app", "")).strip().lower() != app_name:
+            return False
+        cid = str(getattr(ref, "conversation_id", "")).strip()
+        is_blank = bool(getattr(ref, "is_blank_new_chat", False))
+        origin = str(getattr(ref, "origin", "")).strip()
+        tab_id = getattr(ref, "tab_id", None)
+        nonce = str(getattr(ref, "document_nonce", "")).strip()
+        has_full_browser_id = (
+            bool(origin)
+            and isinstance(tab_id, int)
+            and not isinstance(tab_id, bool)
+            and tab_id > 0
+            and bool(nonce)
+        )
+        if app_name == "chatgpt":
+            if origin != "https://chatgpt.com" or not has_full_browser_id:
+                return False
+            return (not cid) if is_blank else bool(cid)
+        if is_blank:
+            return (not cid) and has_full_browser_id
+        return bool(cid)
+
+    @classmethod
+    def _ai_ref_matches(cls, expected: Any, actual: Any, app_name: str) -> bool:
+        if not cls._is_valid_ai_ref(expected, app_name) or not cls._is_valid_ai_ref(actual, app_name):
+            return False
+        exp_blank = bool(getattr(expected, "is_blank_new_chat", False))
+        act_blank = bool(getattr(actual, "is_blank_new_chat", False))
+        if exp_blank != act_blank:
+            return False
+        if exp_blank:
+            return (
+                str(getattr(expected, "origin", "")).strip() == str(getattr(actual, "origin", "")).strip()
+                and getattr(expected, "tab_id", None) == getattr(actual, "tab_id", None)
+                and str(getattr(expected, "document_nonce", "")).strip() == str(getattr(actual, "document_nonce", "")).strip()
+            )
+        if str(getattr(expected, "conversation_id", "")).strip() != str(getattr(actual, "conversation_id", "")).strip():
+            return False
+        exp_origin = str(getattr(expected, "origin", "")).strip()
+        if exp_origin and str(getattr(actual, "origin", "")).strip() != exp_origin:
+            return False
+        exp_tab = getattr(expected, "tab_id", None)
+        if exp_tab is not None and getattr(actual, "tab_id", None) != exp_tab:
+            return False
+        exp_nonce = str(getattr(expected, "document_nonce", "")).strip()
+        if exp_nonce and str(getattr(actual, "document_nonce", "")).strip() != exp_nonce:
+            return False
+        return True
+
+    @classmethod
+    def _ai_ref_identity_key(cls, ref: Any) -> tuple[Any, ...]:
+        if bool(getattr(ref, "is_blank_new_chat", False)):
+            return (
+                "blank",
+                str(getattr(ref, "origin", "")).strip(),
+                getattr(ref, "tab_id", None),
+                str(getattr(ref, "document_nonce", "")).strip(),
+            )
+        return (
+            "conv",
+            str(getattr(ref, "conversation_id", "")).strip(),
+            str(getattr(ref, "origin", "")).strip(),
+            getattr(ref, "tab_id", None),
+            str(getattr(ref, "document_nonce", "")).strip(),
+        )
+
+    @classmethod
+    def _is_new_ai_transition(cls, prev_ref: Any, cand_ref: Any, app_name: str) -> bool:
+        if not cls._is_valid_ai_ref(prev_ref, app_name) or not cls._is_valid_ai_ref(cand_ref, app_name):
+            return False
+        prev_blank = bool(getattr(prev_ref, "is_blank_new_chat", False))
+        cand_blank = bool(getattr(cand_ref, "is_blank_new_chat", False))
+        if prev_blank:
+            # Blank baseline must NEVER silently transition to an existing conversation,
+            # nor jump to a different origin or tab. Same verified blank identity (no-op)
+            # or a different verified blank document_nonce in the same tab/origin is allowed.
+            if not cand_blank:
+                return False
+            return (
+                str(getattr(cand_ref, "origin", "")).strip() == str(getattr(prev_ref, "origin", "")).strip()
+                and getattr(cand_ref, "tab_id", None) == getattr(prev_ref, "tab_id", None)
+            )
+        if cand_blank:
+            return True
+        return str(getattr(cand_ref, "conversation_id", "")).strip() != str(getattr(prev_ref, "conversation_id", "")).strip()
+
+    @staticmethod
+    def _serialize_ai_ref(ref: Any) -> dict[str, object]:
+        out: dict[str, object] = {
+            "conversation_id": str(getattr(ref, "conversation_id", "")),
+            "title": str(getattr(ref, "title", "")),
+            "app": str(getattr(ref, "app", "")),
+        }
+        origin = str(getattr(ref, "origin", "")).strip()
+        if origin:
+            out["origin"] = origin
+        tab_id = getattr(ref, "tab_id", None)
+        if tab_id is not None:
+            out["tab_id"] = tab_id
+        nonce = str(getattr(ref, "document_nonce", "")).strip()
+        if nonce:
+            out["document_nonce"] = nonce
+        out["is_blank_new_chat"] = bool(getattr(ref, "is_blank_new_chat", False))
+        return out
+
+    def _wait_for_new_ai_conversation(
+        self,
+        app_name: str,
+        previous_id: str | Any,
+        cancel_event=None,
+        timeout_sec: float = 0.5,
+        poll_interval_sec: float = 0.02,
+        required_stable_reads: int = 2,
+    ) -> tuple[Any | None, str, bool]:
+        """Poll until a genuinely new, stable, provider-matching conversation identity is observed.
+
+        Requires a trustworthy baseline (`previous_id` non-empty string or valid ConversationRef);
+        never accepts any stable identity when the baseline is missing.
+        """
+        if isinstance(previous_id, str):
+            prev_id_str = previous_id.strip()
+            if not prev_id_str:
+                return None, "Cannot verify a new conversation without a valid previous conversation ID.", False
+            prev_ref = None
+        else:
+            prev_ref = previous_id
+            prev_id_str = ""
+            if not self._is_valid_ai_ref(prev_ref, app_name):
+                return None, "Cannot verify a new conversation without a valid previous conversation identity.", False
+
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        last_candidate_key: tuple[Any, ...] | None = None
+        stable_count = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None, "Cancelled while waiting for new conversation identity.", True
+            ref = self._ai_chat.get_active_conversation(app_name)
+            valid = self._is_valid_ai_ref(ref, app_name)
+            if valid:
+                is_new = (
+                    (str(ref.conversation_id).strip() != prev_id_str and not bool(getattr(ref, "is_blank_new_chat", False)))
+                    if prev_ref is None
+                    else self._is_new_ai_transition(prev_ref, ref, app_name)
+                )
+                if not is_new:
+                    last_candidate_key = None
+                    stable_count = 0
+                else:
+                    cand_key = self._ai_ref_identity_key(ref)
+                    if cand_key == last_candidate_key:
+                        stable_count += 1
+                        if stable_count >= required_stable_reads:
+                            return ref, "", False
+                    else:
+                        last_candidate_key = cand_key
+                        stable_count = 1
+            else:
+                last_candidate_key = None
+                stable_count = 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (
+                    None,
+                    "Could not verify a genuinely new, stable conversation identity before timeout.",
+                    False,
+                )
+            wait_for = min(poll_interval_sec, remaining)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=wait_for):
+                    return None, "Cancelled while waiting for new conversation identity.", True
+            else:
+                time.sleep(wait_for)
 
     def _checkpoint(self, name: str) -> None:
         if self._hook:
@@ -336,6 +541,513 @@ class BoundaryGateway:
                 entry = self.approve_memory_entry(str(validated["text"]), original_prompt)
                 result, decision, reason = entry, "ALLOW_USER", "Memory entry saved after explicit approval"
                 operation_ok = True
+            elif schema.driver == "ai_chat" and self._ai_chat is not None:
+                if operation == "ai_chat.list_conversations" and schema.effects == ("read_only_web",):
+                    if cancel_event is not None and cancel_event.is_set():
+                        result, decision, reason, operation_ok = {"message": "Cancelled before conversation lookup.", "dispatch_status": "NOT_DISPATCHED"}, "CANCELLED", "cancelled before lookup", False
+                    else:
+                        self._checkpoint("before_dispatch")
+                        convs = self._ai_chat.list_conversations(str(validated["app"]), str(validated["query"]))
+                        result = [{"conversation_id": c.conversation_id, "title": c.title, "app": c.app} for c in convs]
+                        decision, reason, operation_ok = "ALLOW", "listed AI chat conversations", True
+                elif operation in ("ai_chat.open_app", "ai_chat.start_new_chat", "ai_chat.open_conversation"):
+                    if self._policy is None:
+                        raise PermissionError(f"{operation} requires PolicyEngine")
+                    if cancel_event is not None and cancel_event.is_set():
+                        result = {"message": "Cancelled before approval.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                    else:
+                        eff = EffectType.OS_STATE if operation == "ai_chat.open_app" else EffectType.UI_INPUT
+                        pol = self._policy.evaluate(ActionRequest(
+                            skill="ai_chat", action=operation.split(".", 1)[1],
+                            tier=ExecutionTier.TIER_1_UIA_DOM, effect=eff,
+                            origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                            consumed_untrusted_data=bool(consumed_untrusted_data),
+                            target_summary=f"{operation}: {validated}",
+                        ))
+                        if cancel_event is not None and cancel_event.is_set():
+                            result = {"message": "Cancelled after approval before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "CANCELLED", result["message"], False
+                        elif not pol.allowed:
+                            result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                        else:
+                            self._checkpoint("before_dispatch")
+                            if cancel_event is not None and cancel_event.is_set():
+                                result = {"message": "Cancelled before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "CANCELLED", result["message"], False
+                            elif operation == "ai_chat.open_app":
+                                ok_op = bool(self._ai_chat.open_app(str(validated["app"])))
+                                result = {"message": "Opened AI chat app." if ok_op else "Failed to open AI chat app.", "dispatch_status": "COMPLETED" if ok_op else "UNCERTAIN"}
+                                decision, reason, operation_ok = (pol.decision.value if ok_op else "ABORTED_TOCTOU"), result["message"], ok_op
+                            elif operation == "ai_chat.start_new_chat":
+                                app_name = str(validated["app"]).strip().lower()
+                                prev_ref = self._ai_chat.get_active_conversation(app_name)
+                                if not self._is_valid_ai_ref(prev_ref, app_name):
+                                    result = {
+                                        "message": "Cannot verify previous active conversation identity; refusing to start new chat.",
+                                        "dispatch_status": "NOT_DISPATCHED",
+                                    }
+                                    decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                else:
+                                    ok_op = bool(self._ai_chat.start_new_chat(app_name))
+                                    if not ok_op:
+                                        result = {"message": "Failed to start new chat.", "dispatch_status": "UNCERTAIN"}
+                                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                    else:
+                                        active_ref, wait_err, was_cancelled = self._wait_for_new_ai_conversation(
+                                            app_name, prev_ref, cancel_event=cancel_event
+                                        )
+                                        if active_ref is None:
+                                            result = {
+                                                "message": wait_err,
+                                                "dispatch_status": "NOT_DISPATCHED" if was_cancelled else "UNCERTAIN",
+                                            }
+                                            decision = "CANCELLED" if was_cancelled else "ABORTED_TOCTOU"
+                                            reason, operation_ok = wait_err, False
+                                        else:
+                                            import secrets
+                                            now = time.monotonic()
+                                            for k, (_r, ts) in list(self._bound_ai_convs.items()):
+                                                if now - ts > 60:
+                                                    self._bound_ai_convs.pop(k, None)
+                                            bid = secrets.token_urlsafe(24)
+                                            self._bound_ai_convs[bid] = (active_ref, now)
+                                            if len(self._bound_ai_convs) > 64:
+                                                oldest = min(self._bound_ai_convs, key=lambda k: self._bound_ai_convs[k][1])
+                                                self._bound_ai_convs.pop(oldest, None)
+                                            label = (
+                                                active_ref.destination_label()
+                                                if hasattr(active_ref, "destination_label")
+                                                else active_ref.conversation_id
+                                            )
+                                            result = {
+                                                "message": f"Started new chat '{active_ref.title}' ({label}).",
+                                                "binding_id": bid,
+                                                "conversation": self._serialize_ai_ref(active_ref),
+                                                "dispatch_status": "COMPLETED",
+                                            }
+                                            decision, reason, operation_ok = pol.decision.value, result["message"], True
+                            else:
+                                from skills.ai_chat_bridge import ConversationRef
+                                app_name = str(validated["app"]).strip().lower()
+                                ref = ConversationRef(str(validated["conversation_id"]).strip(), str(validated["title"]).strip(), app_name)
+                                ok_op = bool(self._ai_chat.open_conversation(app_name, ref))
+                                if not ok_op:
+                                    result = {"message": "Failed to open conversation.", "dispatch_status": "UNCERTAIN"}
+                                    decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                else:
+                                    active_ref = self._ai_chat.get_active_conversation(app_name)
+                                    if (
+                                        active_ref is None
+                                        or str(active_ref.conversation_id).strip() != ref.conversation_id
+                                        or str(active_ref.app).strip().lower() != app_name
+                                    ):
+                                        result = {"message": f"Active conversation identity mismatch after opening '{ref.conversation_id}'.", "dispatch_status": "UNCERTAIN"}
+                                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                    else:
+                                        import secrets
+                                        now = time.monotonic()
+                                        for k, (_r, ts) in list(self._bound_ai_convs.items()):
+                                            if now - ts > 60:
+                                                self._bound_ai_convs.pop(k, None)
+                                        bid = secrets.token_urlsafe(24)
+                                        self._bound_ai_convs[bid] = (active_ref, now)
+                                        if len(self._bound_ai_convs) > 64:
+                                            oldest = min(self._bound_ai_convs, key=lambda k: self._bound_ai_convs[k][1])
+                                            self._bound_ai_convs.pop(oldest, None)
+                                        result = {
+                                            "message": f"Opened '{active_ref.title}' ({active_ref.conversation_id}).",
+                                            "binding_id": bid,
+                                            "conversation": {"conversation_id": active_ref.conversation_id, "title": active_ref.title, "app": active_ref.app},
+                                            "dispatch_status": "COMPLETED",
+                                        }
+                                        decision, reason, operation_ok = pol.decision.value, result["message"], True
+                elif operation == "ai_chat.submit_prompt" and schema.effects == ("external_send",):
+                    if self._policy is None:
+                        raise PermissionError("ai_chat.submit_prompt requires PolicyEngine")
+                    app_name = str(validated["app"]).strip().lower()
+                    binding_id = str(validated["binding_id"]).strip()
+                    prompt_text = str(validated["prompt"])
+                    prov = str(validated.get("provenance") or provenance)
+                    if cancel_event is not None and cancel_event.is_set():
+                        result = {"message": "Cancelled before AI chat submission.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                    else:
+                        bound_entry = self._bound_ai_convs.pop(binding_id, None)
+                        if bound_entry is None:
+                            result = {"message": "Invalid, fabricated, or already-used conversation binding.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                        elif time.monotonic() - bound_entry[1] > 60.0:
+                            result = {"message": "Conversation binding expired; reopen conversation and retry.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                        elif str(bound_entry[0].app).strip().lower() != app_name:
+                            result = {"message": f"Conversation binding provider mismatch: '{bound_entry[0].app}' != '{app_name}'.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                        else:
+                            bound_ref = bound_entry[0]
+                            active_ref = self._ai_chat.get_active_conversation(app_name)
+                            dest_label = (
+                                bound_ref.destination_label()
+                                if hasattr(bound_ref, "destination_label")
+                                else str(bound_ref.conversation_id)
+                            )
+                            if not self._ai_ref_matches(bound_ref, active_ref, app_name):
+                                result = {"message": f"Destination conversation changed or unverifiable (expected '{dest_label}').", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                            else:
+                                extra_dest = ""
+                                if getattr(bound_ref, "origin", ""):
+                                    extra_dest += f"Origin: {bound_ref.origin}\n"
+                                if getattr(bound_ref, "tab_id", None) is not None:
+                                    extra_dest += f"Tab ID: {bound_ref.tab_id}\n"
+                                if getattr(bound_ref, "document_nonce", ""):
+                                    extra_dest += f"Document nonce: {bound_ref.document_nonce}\n"
+                                if getattr(bound_ref, "is_blank_new_chat", False):
+                                    extra_dest += "Chat state: verified blank new chat\n"
+                                envelope = (
+                                    f"External AI chat submission\n"
+                                    f"Provider: {app_name}\n"
+                                    f"{extra_dest}"
+                                    f"Destination conversation ID: {bound_ref.conversation_id or '(blank new chat)'}\n"
+                                    f"Destination conversation title: {bound_ref.title}\n"
+                                    f"Provenance: {prov}\n"
+                                    f"Exact message:\n{prompt_text}"
+                                )
+                                origin = ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT
+                                pol = self._policy.evaluate(ActionRequest(
+                                    skill="ai_chat", action="submit_prompt",
+                                    tier=ExecutionTier.TIER_3_LOCAL_LLM if origin == ActionOrigin.LLM_PLANNER else ExecutionTier.TIER_1_UIA_DOM,
+                                    effect=EffectType.EXTERNAL_SEND, origin=origin,
+                                    consumed_untrusted_data=bool(consumed_untrusted_data),
+                                    target_summary=envelope,
+                                ))
+                                review_id = self._audit.log_external_review(
+                                    f"AI Chat ({app_name})", f"{bound_ref.title} [{dest_label}]",
+                                    envelope, pol.decision.value,
+                                    "approved-confirmation-complete" if pol.allowed else "blocked-or-denied",
+                                )
+                                if cancel_event is not None and cancel_event.is_set():
+                                    self._audit.update_external_review_state(review_id, "CANCELLED", "cancelled-after-approval-before-submit")
+                                    result = {"message": "Cancelled after approval before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
+                                    decision, reason, operation_ok = "CANCELLED", result["message"], False
+                                elif not pol.allowed:
+                                    result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                                    decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                                else:
+                                    # Revalidate exact destination identity immediately before dispatch.
+                                    active_now = self._ai_chat.get_active_conversation(app_name)
+                                    if not self._ai_ref_matches(bound_ref, active_now, app_name):
+                                        self._audit.update_external_review_state(review_id, "ABORTED_TOCTOU", "destination-id-changed-before-submit")
+                                        result = {"message": f"Destination conversation changed before dispatch (expected '{dest_label}').", "dispatch_status": "NOT_DISPATCHED"}
+                                        decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                    else:
+                                        self._checkpoint("before_dispatch")
+                                        if cancel_event is not None and cancel_event.is_set():
+                                            self._audit.update_external_review_state(review_id, "CANCELLED", "cancelled-immediately-before-submit")
+                                            result = {"message": "Cancelled immediately before dispatch.", "dispatch_status": "NOT_DISPATCHED"}
+                                            decision, reason, operation_ok = "CANCELLED", result["message"], False
+                                        else:
+                                            # Mandatory secure backend contract: NEVER invoke legacy submit_prompt(app, text).
+                                            submit_fn = self._ai_chat.submit_prompt
+                                            try:
+                                                sig_params = inspect.signature(submit_fn).parameters
+                                            except (TypeError, ValueError) as sig_exc:
+                                                self._audit.update_external_review_state(review_id, "DENY_POLICY", "uninspectable-submit-signature")
+                                                result = {
+                                                    "message": f"Blocked: backend submit_prompt signature could not be verified ({sig_exc}).",
+                                                    "dispatch_status": "NOT_DISPATCHED",
+                                                }
+                                                decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                                            else:
+                                                has_dest = "expected_destination" in sig_params
+                                                has_cancel = "cancel_event" in sig_params
+                                                if not (has_dest and has_cancel):
+                                                    missing = [n for n, ok in (("expected_destination", has_dest), ("cancel_event", has_cancel)) if not ok]
+                                                    self._audit.update_external_review_state(review_id, "DENY_POLICY", "missing-secure-submit-params")
+                                                    result = {
+                                                        "message": f"Blocked: backend submit_prompt missing required parameter(s): {', '.join(missing)}.",
+                                                        "dispatch_status": "NOT_DISPATCHED",
+                                                    }
+                                                    decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                                                else:
+                                                    try:
+                                                        raw_sub = submit_fn(
+                                                            app_name,
+                                                            prompt_text,
+                                                            expected_destination=bound_ref,
+                                                            cancel_event=cancel_event,
+                                                        )
+                                                    except Exception as sub_exc:
+                                                        self._audit.update_external_review_state(review_id, "UNCERTAIN", "exception-during-submit")
+                                                        result = {"message": f"Outcome uncertain during submission: {sub_exc}", "dispatch_status": "UNCERTAIN"}
+                                                        decision, reason, operation_ok = "UNCERTAIN", result["message"], False
+                                                    else:
+                                                        from skills.ai_chat_bridge import SubmissionResult
+
+                                                        err_detail = ""
+                                                        post_dest = None
+                                                        if not isinstance(raw_sub, SubmissionResult):
+                                                            ok_sub = False
+                                                            err_detail = "Outcome uncertain: backend submit_prompt did not return a structured SubmissionResult."
+                                                        elif raw_sub.ok is not True:
+                                                            ok_sub = False
+                                                            err_detail = raw_sub.error or "Outcome uncertain: submission did not confirm."
+                                                        elif raw_sub.destination is None:
+                                                            ok_sub = False
+                                                            err_detail = "Outcome uncertain: SubmissionResult is missing a verified destination."
+                                                        else:
+                                                            cand_dest = raw_sub.destination
+                                                            if not self._is_valid_ai_ref(cand_dest, app_name):
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: post-submission destination identity is invalid."
+                                                            elif bool(getattr(cand_dest, "is_blank_new_chat", False)) or not str(getattr(cand_dest, "conversation_id", "")).strip():
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: post-submission conversation ID was not assigned."
+                                                            elif (
+                                                                str(getattr(bound_ref, "origin", "")).strip()
+                                                                and str(getattr(cand_dest, "origin", "")).strip() != str(getattr(bound_ref, "origin", "")).strip()
+                                                            ) or (
+                                                                getattr(bound_ref, "tab_id", None) is not None
+                                                                and getattr(cand_dest, "tab_id", None) != getattr(bound_ref, "tab_id", None)
+                                                            ) or (
+                                                                str(getattr(bound_ref, "document_nonce", "")).strip()
+                                                                and str(getattr(cand_dest, "document_nonce", "")).strip() != str(getattr(bound_ref, "document_nonce", "")).strip()
+                                                            ):
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: post-submission browser identity changed unexpectedly."
+                                                            elif (
+                                                                not bool(getattr(bound_ref, "is_blank_new_chat", False))
+                                                                and str(getattr(cand_dest, "conversation_id", "")).strip() != str(getattr(bound_ref, "conversation_id", "")).strip()
+                                                            ):
+                                                                ok_sub = False
+                                                                err_detail = "Outcome uncertain: existing conversation ID changed after submission."
+                                                            else:
+                                                                ok_sub = True
+                                                                post_dest = cand_dest
+                                                        self._audit.update_external_review_state(
+                                                            review_id,
+                                                            pol.decision.value if ok_sub else "UNCERTAIN",
+                                                            "submitted" if ok_sub else "submit-failed",
+                                                        )
+                                                        result = {
+                                                            "message": "Prompt submitted." if ok_sub else err_detail,
+                                                            "dispatch_status": "COMPLETED" if ok_sub else "UNCERTAIN",
+                                                        }
+                                                        if ok_sub and post_dest is not None:
+                                                            dest_ser = self._serialize_ai_ref(post_dest)
+                                                            result["destination"] = dest_ser
+                                                            result["conversation"] = dest_ser
+                                                        decision = pol.decision.value if ok_sub else "UNCERTAIN"
+                                                        reason, operation_ok = result["message"], ok_sub
+                else:
+                    raise PermissionError("ai_chat operation/effect mismatch")
+            elif schema.driver == "instagram" and self._instagram is not None:
+                if operation in ("instagram.open_app", "instagram.open_reels"):
+                    if self._policy is None:
+                        raise PermissionError(f"{operation} requires PolicyEngine")
+                    if cancel_event is not None and cancel_event.is_set():
+                        result = {"message": f"Cancelled before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                    else:
+                        eff = EffectType.OS_STATE if operation == "instagram.open_app" else EffectType.UI_INPUT
+                        dest = "https://www.instagram.com/" if operation == "instagram.open_app" else "https://www.instagram.com/reels/"
+                        pol = self._policy.evaluate(ActionRequest(
+                            skill="instagram", action=operation.split(".", 1)[1],
+                            tier=ExecutionTier.TIER_1_UIA_DOM, effect=eff,
+                            origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                            consumed_untrusted_data=bool(consumed_untrusted_data),
+                            target_summary=f"{operation}\nDestination: {dest}",
+                        ))
+                        if cancel_event is not None and cancel_event.is_set():
+                            result = {"message": f"Cancelled after approval before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "CANCELLED", result["message"], False
+                        elif not pol.allowed:
+                            result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                        else:
+                            self._checkpoint("before_dispatch")
+                            if cancel_event is not None and cancel_event.is_set():
+                                result = {"message": f"Cancelled immediately before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "CANCELLED", result["message"], False
+                            else:
+                                try:
+                                    ok_nav = bool(
+                                        self._instagram.open_instagram()
+                                        if operation == "instagram.open_app"
+                                        else self._instagram.open_reels()
+                                    )
+                                except Exception as nav_exc:
+                                    result = {"message": f"Outcome uncertain during {operation}: {nav_exc}", "dispatch_status": "UNCERTAIN"}
+                                    decision, reason, operation_ok = "UNCERTAIN", result["message"], False
+                                else:
+                                    result = {"message": f"{operation} succeeded." if ok_nav else f"{operation} failed.", "dispatch_status": "COMPLETED" if ok_nav else "UNCERTAIN"}
+                                    decision, reason, operation_ok = (pol.decision.value if ok_nav else "ABORTED_TOCTOU"), result["message"], ok_nav
+                elif operation == "instagram.inspect_reel" and schema.effects == ("read_only_web",):
+                    self._checkpoint("before_dispatch")
+                    reel = self._instagram.get_first_visible_reel()
+                    result = None if reel is None else {"reel_id": reel.reel_id, "is_liked": reel.is_liked, "visible": reel.visible}
+                    decision, reason, operation_ok = "ALLOW", "inspected first visible reel", reel is not None
+                elif operation == "instagram.like_reel" and schema.effects == ("ui_input",):
+                    if self._policy is None:
+                        raise PermissionError("instagram.like_reel requires PolicyEngine")
+                    expected_id = str(validated["expected_reel_id"]).strip()
+                    ctx = str(validated.get("context") or "").strip()
+                    if cancel_event is not None and cancel_event.is_set():
+                        result = {"message": "Cancelled before Instagram Like approval.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                    else:
+                        current = self._instagram.get_first_visible_reel()
+                        if current is None or not current.visible or current.reel_id != expected_id:
+                            result = {"message": f"Reel identity changed or unavailable (expected '{expected_id}').", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                        elif current.is_liked:
+                            result = {"message": f"Reel '{expected_id}' is already liked; skipped click.", "skipped_already_liked": True, "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "ALLOW", result["message"], True
+                        else:
+                            envelope = (
+                                f"Instagram Reels Like\n"
+                                f"Destination reel ID: {expected_id}\n"
+                                f"Current liked state: {current.is_liked}\n"
+                                f"Context: {ctx or '(none provided)'}"
+                            )
+                            pol = self._policy.evaluate(ActionRequest(
+                                skill="instagram", action="like_reel",
+                                tier=ExecutionTier.TIER_1_UIA_DOM, effect=EffectType.UI_INPUT,
+                                origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                                consumed_untrusted_data=bool(consumed_untrusted_data),
+                                target_summary=envelope,
+                            ))
+                            if cancel_event is not None and cancel_event.is_set():
+                                result = {"message": "Cancelled after approval before Like click.", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "CANCELLED", result["message"], False
+                            elif not pol.allowed:
+                                result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                            else:
+                                # Re-read immediately before click to prevent toggling the wrong reel.
+                                fresh_reel = self._instagram.get_first_visible_reel()
+                                if fresh_reel is None or not fresh_reel.visible or fresh_reel.reel_id != expected_id:
+                                    result = {"message": f"Reel identity changed before Like click (expected '{expected_id}').", "dispatch_status": "NOT_DISPATCHED"}
+                                    decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                elif fresh_reel.is_liked:
+                                    result = {"message": f"Reel '{expected_id}' became liked; skipped click.", "skipped_already_liked": True, "dispatch_status": "NOT_DISPATCHED"}
+                                    decision, reason, operation_ok = "ALLOW", result["message"], True
+                                else:
+                                    self._checkpoint("before_dispatch")
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        result = {"message": "Cancelled immediately before Like click.", "dispatch_status": "NOT_DISPATCHED"}
+                                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                                    else:
+                                        try:
+                                            clicked = bool(self._instagram.click_like(expected_id))
+                                        except Exception as ig_exc:
+                                            result = {"message": f"Outcome uncertain during Like click: {ig_exc}", "dispatch_status": "UNCERTAIN"}
+                                            decision, reason, operation_ok = "UNCERTAIN", result["message"], False
+                                        else:
+                                            after = self._instagram.get_reel_state(expected_id)
+                                            verified = bool(clicked and after is not None and after.is_liked)
+                                            result = {"message": f"Liked and verified reel '{expected_id}'." if verified else "Outcome uncertain: could not verify liked state.", "dispatch_status": "COMPLETED" if verified else "UNCERTAIN"}
+                                            decision = pol.decision.value if verified else "UNCERTAIN"
+                                            reason, operation_ok = result["message"], verified
+                else:
+                    raise PermissionError("instagram operation/effect mismatch")
+            elif schema.driver == "desktop" and self._desktop is not None:
+                if operation == "desktop.list_windows" and schema.effects == ("read_only_local",):
+                    self._checkpoint("before_dispatch")
+                    wins = self._desktop.list_windows()
+                    result = [{"hwnd": w.hwnd, "title": w.title} for w in wins]
+                    decision, reason, operation_ok = "ALLOW", "listed visible desktop windows", True
+                elif operation in ("desktop.open_app", "desktop.open_file", "desktop.open_folder", "desktop.focus_window"):
+                    if self._policy is None:
+                        raise PermissionError(f"{operation} requires PolicyEngine")
+                    if cancel_event is not None and cancel_event.is_set():
+                        result = {"message": f"Cancelled before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                    else:
+                        eff = EffectType.UI_INPUT if operation == "desktop.focus_window" else EffectType.OS_STATE
+                        summary = f"{operation}: {validated}"
+                        pol = self._policy.evaluate(ActionRequest(
+                            skill="desktop", action=operation.split(".", 1)[1],
+                            tier=ExecutionTier.TIER_0_OS_API, effect=eff,
+                            origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                            consumed_untrusted_data=bool(consumed_untrusted_data),
+                            target_summary=summary,
+                        ))
+                        if cancel_event is not None and cancel_event.is_set():
+                            result = {"message": f"Cancelled after approval before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "CANCELLED", result["message"], False
+                        elif not pol.allowed:
+                            result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                        else:
+                            self._checkpoint("before_dispatch")
+                            if cancel_event is not None and cancel_event.is_set():
+                                result = {"message": f"Cancelled immediately before {operation}.", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "CANCELLED", result["message"], False
+                            else:
+                                if operation == "desktop.open_app":
+                                    arg_s = str(validated["arg"]) if "arg" in validated and validated["arg"] else None
+                                    sr = self._desktop.open_app(str(validated["app_name"]), args=[arg_s] if arg_s else None)
+                                elif operation == "desktop.open_file":
+                                    sr = self._desktop.open_file(str(validated["path"]))
+                                elif operation == "desktop.open_folder":
+                                    sr = self._desktop.open_folder(str(validated["path"]))
+                                else:
+                                    sr = self._desktop.focus_window(str(validated["title_substring"]))
+                                result = {"message": sr.message, "dispatch_status": "COMPLETED" if sr.ok else "NOT_DISPATCHED"}
+                                decision = pol.decision.value if sr.ok else "DENY_POLICY"
+                                reason, operation_ok = sr.message, sr.ok
+                else:
+                    raise PermissionError("desktop operation/effect mismatch")
+            elif schema.driver == "desktop_reveal" and self._local_finder is not None:
+                if operation == "desktop.reveal_file" and schema.effects == ("os_state",):
+                    if self._policy is None:
+                        raise PermissionError("desktop.reveal_file requires PolicyEngine")
+                    raw_path = str(validated["path"]).strip()
+                    from skills.local_finder import is_unc_path
+                    if not raw_path or is_unc_path(raw_path):
+                        result = {"message": "Blocked: empty or UNC/network path.", "dispatch_status": "NOT_DISPATCHED"}
+                        decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                    else:
+                        resolved_path = str(Path(raw_path).resolve())
+                        if is_unc_path(resolved_path) or not self._local_finder._index.has_path(resolved_path):
+                            result = {"message": "Blocked: path is not present in the local file index.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "DENY_POLICY", result["message"], False
+                        elif cancel_event is not None and cancel_event.is_set():
+                            result = {"message": "Cancelled before reveal approval.", "dispatch_status": "NOT_DISPATCHED"}
+                            decision, reason, operation_ok = "CANCELLED", result["message"], False
+                        else:
+                            pol = self._policy.evaluate(ActionRequest(
+                                skill="desktop", action="reveal_file",
+                                tier=ExecutionTier.TIER_0_OS_API, effect=EffectType.OS_STATE,
+                                origin=ActionOrigin.LLM_PLANNER if (used_llm or consumed_untrusted_data) else ActionOrigin.USER_DIRECT,
+                                consumed_untrusted_data=bool(consumed_untrusted_data),
+                                target_summary=f"Reveal file in Windows Explorer:\n{resolved_path}",
+                            ))
+                            if cancel_event is not None and cancel_event.is_set():
+                                result = {"message": "Cancelled after approval before Explorer reveal.", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = "CANCELLED", result["message"], False
+                            elif not pol.allowed:
+                                result = {"message": f"[{pol.decision.value}] {pol.reason}", "dispatch_status": "NOT_DISPATCHED"}
+                                decision, reason, operation_ok = pol.decision.value, pol.reason, False
+                            else:
+                                # Revalidate eligibility immediately before dispatch.
+                                if not self._local_finder._index.has_path(resolved_path) or not Path(resolved_path).exists():
+                                    result = {"message": "Blocked: file is no longer indexed or available.", "dispatch_status": "NOT_DISPATCHED"}
+                                    decision, reason, operation_ok = "ABORTED_TOCTOU", result["message"], False
+                                else:
+                                    self._checkpoint("before_dispatch")
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        result = {"message": "Cancelled immediately before Explorer reveal.", "dispatch_status": "NOT_DISPATCHED"}
+                                        decision, reason, operation_ok = "CANCELLED", result["message"], False
+                                    else:
+                                        sr = self._local_finder.reveal_in_explorer(resolved_path)
+                                        result = {"message": sr.message, "dispatch_status": "COMPLETED" if sr.ok else "NOT_DISPATCHED"}
+                                        decision = pol.decision.value if sr.ok else "DENY_POLICY"
+                                        reason, operation_ok = sr.message, sr.ok
+                else:
+                    raise PermissionError("desktop_reveal operation/effect mismatch")
             else:
                 raise PermissionError("unsupported driver/effect")
         except Exception as exc:

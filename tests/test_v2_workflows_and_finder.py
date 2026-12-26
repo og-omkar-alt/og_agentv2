@@ -187,7 +187,6 @@ def test_youtube_to_whatsapp_workflow_happy_ambiguous_and_dedup() -> None:
         channel="Striver",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
         runner=runner,
     )
     assert rep.ok
@@ -202,7 +201,6 @@ def test_youtube_to_whatsapp_workflow_happy_ambiguous_and_dedup() -> None:
         channel="Striver",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
         runner=runner,
     )
     assert rep2.ok and len(sent_messages) == 1
@@ -214,7 +212,6 @@ def test_youtube_to_whatsapp_workflow_happy_ambiguous_and_dedup() -> None:
         contact_name="Nimish",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
     )
     assert rep_ambig_vid.status == StepStatus.NEEDS_CLARIFICATION
 
@@ -226,7 +223,6 @@ def test_youtube_to_whatsapp_workflow_happy_ambiguous_and_dedup() -> None:
         channel="Striver",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
     )
     assert rep_ambig_chat.status == StepStatus.NEEDS_CLARIFICATION
 
@@ -238,7 +234,6 @@ def test_youtube_to_whatsapp_workflow_happy_ambiguous_and_dedup() -> None:
         contact_name="Nimish",
         search_chats_fn=_search_chats,
         fill_draft_fn=_fill,
-        authorized=True,
     )
     assert rep_bad_url.status == StepStatus.NEEDS_CLARIFICATION
 
@@ -256,6 +251,7 @@ class _MockAIChatBackend:
 
     def start_new_chat(self, app_name: str) -> bool:
         self.new_chats.append(app_name)
+        self._active_chatgpt_id = f"cgpt_new_{len(self.new_chats)}"
         return True
 
     def list_conversations(self, app_name: str, query: str) -> list[ConversationRef]:
@@ -265,39 +261,81 @@ class _MockAIChatBackend:
         self._active = ref.title
         return True
 
+    def get_active_conversation(self, app_name: str) -> ConversationRef | None:
+        if app_name == "chatgpt":
+            cid = getattr(self, "_active_chatgpt_id", "cgpt_old_0")
+            return ConversationRef(
+                cid,
+                "New Chat",
+                "chatgpt",
+                origin="https://chatgpt.com",
+                tab_id=77,
+                document_nonce=f"nonce-{cid}",
+                is_blank_new_chat=False,
+            )
+        for c in self._convs:
+            if c.title == self._active:
+                return c
+        return None
+
     def get_active_conversation_title(self, app_name: str) -> str:
         return self._active
 
-    def submit_prompt(self, app_name: str, text: str) -> bool:
+    def submit_prompt(self, app_name: str, text: str, *, expected_destination=None, cancel_event=None):
+        from skills.ai_chat_bridge import SubmissionResult
         self.submitted.append((app_name, text))
-        return True
+        if expected_destination is not None and getattr(expected_destination, "is_blank_new_chat", False):
+            return SubmissionResult(ok=True, destination=ConversationRef(
+                "cgpt_assigned_1", "New Chat", app_name,
+                origin=expected_destination.origin,
+                tab_id=expected_destination.tab_id,
+                document_nonce=expected_destination.document_nonce,
+                is_blank_new_chat=False,
+            ))
+        return SubmissionResult(ok=True, destination=expected_destination)
 
-    def wait_for_completion(self, app_name: str, timeout_sec: float) -> GenerationResult:
+    def wait_for_completion(self, app_name: str, timeout_sec: float, *, expected_destination=None) -> GenerationResult:
         return GenerationResult(completed=True, response_text=self._response_text)
 
-    def verify_message_present(self, app_name: str, text_excerpt: str) -> bool:
+    def verify_message_present(self, app_name: str, text_excerpt: str, *, expected_destination=None) -> bool:
         return any(app == app_name and text_excerpt in txt for app, txt in self.submitted)
 
 
-def test_chatgpt_to_gemini_transfer_and_no_accidental_new_chat() -> None:
+def test_chatgpt_to_gemini_transfer_and_no_accidental_new_chat(tmp_path: Path) -> None:
+    from core.boundary_gateway import BoundaryGateway
+    from core.config_loader import load_policies
+    from core.models import ConfirmOutcome, PolicyDecision
+    from core.paths import PROJECT_ROOT
+    from core.policy_engine import PolicyEngine
+    from core.privacy_guard import ForegroundContext, PrivacyGuard
+    from core.storage import AuditStore
+
     backend = _MockAIChatBackend([ConversationRef("g1", "Example Conversation", "gemini")])
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("code.exe", "Chrome"))
+    policy = PolicyEngine(cfg, audit, privacy, confirm_callback=lambda *_: ConfirmOutcome(True, PolicyDecision.ALLOW_USER, "ok"))
+    gw = BoundaryGateway(tmp_path, audit, policy=policy, ai_chat_backend=backend)
     rep = run_chatgpt_to_gemini(
         backend,
         prompt="Explain B-Trees",
         target_conversation_title="Example Conversation",
-        authorized=True,
+        gateway=gw,
     )
-    assert rep.ok
+    # Tainted ChatGPT output MUST be blocked by the taint firewall (never bypassed)!
+    assert not rep.ok
+    assert "DENY_TAINTED" in rep.failure_reason
     assert backend.new_chats == ["chatgpt"]  # NEVER started a new Gemini chat!
-    assert backend.submitted[-1] == ("gemini", "Here is the answer.")
+    assert not any(app == "gemini" for app, _ in backend.submitted)
 
     # Missing target Gemini conversation asks clarification instead of creating a new one
     backend2 = _MockAIChatBackend([])
+    gw2 = BoundaryGateway(tmp_path, audit, policy=policy, ai_chat_backend=backend2)
     rep_missing = run_chatgpt_to_gemini(
         backend2,
         prompt="Explain B-Trees",
         target_conversation_title="Nonexistent Chat",
-        authorized=True,
+        gateway=gw2,
     )
     assert rep_missing.status == StepStatus.NEEDS_CLARIFICATION
     assert backend2.new_chats == ["chatgpt"]
@@ -327,17 +365,33 @@ class _MockInstagramBackend:
         return ReelState(reel_id, is_liked=self.liked, visible=self.visible)
 
 
-def test_instagram_like_reel_does_not_toggle_off_already_liked() -> None:
+def test_instagram_like_reel_does_not_toggle_off_already_liked(tmp_path: Path) -> None:
+    from core.boundary_gateway import BoundaryGateway
+    from core.config_loader import load_policies
+    from core.models import ConfirmOutcome, PolicyDecision
+    from core.paths import PROJECT_ROOT
+    from core.policy_engine import PolicyEngine
+    from core.privacy_guard import ForegroundContext, PrivacyGuard
+    from core.storage import AuditStore
+
+    cfg = load_policies(PROJECT_ROOT / "config" / "policies.yaml")
+    audit = AuditStore(":memory:")
+    privacy = PrivacyGuard(cfg, context_provider=lambda: ForegroundContext("code.exe", "Chrome"))
+    policy = PolicyEngine(cfg, audit, privacy, confirm_callback=lambda *_: ConfirmOutcome(True, PolicyDecision.ALLOW_USER, "ok"))
+
     already = _MockInstagramBackend(initial_liked=True)
-    rep1 = run_like_first_reel(already, like_requested=True, authorized=True)
+    gw1 = BoundaryGateway(tmp_path, audit, policy=policy, instagram_backend=already)
+    rep1 = run_like_first_reel(already, like_requested=True, gateway=gw1)
     assert rep1.ok and already.clicks == 0 and already.liked is True
 
     unliked = _MockInstagramBackend(initial_liked=False)
-    rep2 = run_like_first_reel(unliked, like_requested=True, authorized=True)
+    gw2 = BoundaryGateway(tmp_path, audit, policy=policy, instagram_backend=unliked)
+    rep2 = run_like_first_reel(unliked, like_requested=True, gateway=gw2)
     assert rep2.ok and unliked.clicks == 1 and unliked.liked is True
 
     missing = _MockInstagramBackend(initial_liked=False, visible=False)
-    rep3 = run_like_first_reel(missing, like_requested=True, authorized=True)
+    gw3 = BoundaryGateway(tmp_path, audit, policy=policy, instagram_backend=missing)
+    rep3 = run_like_first_reel(missing, like_requested=True, gateway=gw3)
     assert not rep3.ok
 
 

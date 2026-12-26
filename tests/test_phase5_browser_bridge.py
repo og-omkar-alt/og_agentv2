@@ -71,13 +71,21 @@ def test_extension_manifest_scoping_and_no_auto_send_code() -> None:
     ext_dir = PROJECT_ROOT / "extensions" / "browser_bridge"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
 
-    # Tight host_permissions — ONLY web.whatsapp.com and mail.google.com
+    # Tight host_permissions — ONLY web.whatsapp.com, mail.google.com, and chatgpt.com
     assert set(manifest["host_permissions"]) == {
         "https://web.whatsapp.com/*",
         "https://mail.google.com/*",
+        "https://chatgpt.com/*",
     }
     assert set(manifest["permissions"]) == {"nativeMessaging", "tabs", "alarms", "scripting"}
     assert "<all_urls>" not in json.dumps(manifest)
+
+    # Structural check: chatgpt_content.js is strictly scoped with no eval/generic execution
+    cg_js = (ext_dir / "chatgpt_content.js").read_text(encoding="utf-8")
+    assert "eval(" not in cg_js
+    assert "new Function" not in cg_js
+    assert "browser.execute" not in cg_js
+    assert "browser.run_javascript" not in cg_js
 
     # Structural check: whatsapp_content.js has ZERO Enter dispatch or Send click
     wa_js = (ext_dir / "whatsapp_content.js").read_text(encoding="utf-8")

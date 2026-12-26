@@ -24,6 +24,7 @@
     chatRow: [
       '#pane-side div[role="listitem"]',
       '#pane-side div[role="row"]',
+      '#pane-side [data-testid="cell-frame-container"]',
       '#pane-side [role="gridcell"]',
     ],
     chatTitle: [
@@ -77,12 +78,31 @@
     return null;
   }
 
+  const INVISIBLE_UNICODE_RE = /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g;
+
+  function normalizeMatchText(raw) {
+    return String(raw || "")
+      .normalize("NFKC")
+      .replace(INVISIBLE_UNICODE_RE, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
   function queryAllRows() {
+    const seen = new Set();
+    const out = [];
     for (const sel of SELECTORS.chatRow) {
       const els = Array.from(document.querySelectorAll(sel)).filter(isElementVisible);
-      if (els.length > 0) return els;
+      for (const el of els) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
     }
-    return [];
+    return out;
   }
 
   function sleep(ms) {
@@ -203,29 +223,62 @@
     return NO_RESULTS_TEXT_RE.test((pane.innerText || "").slice(0, 1000));
   }
 
-  async function pollForSearchRows(timeoutMs = 2500) {
+  function rowMatchesExpectedQuery(row, expectedQuery) {
+    const needle = normalizeMatchText(expectedQuery);
+    if (!needle) return true;
+    const titleEl = queryFirst(SELECTORS.chatTitle, row);
+    const dn = normalizeMatchText(titleEl?.getAttribute("title") || titleEl?.textContent || "");
+    if (!dn) return false;
+    if (dn === needle || dn.includes(needle)) return true;
+    const tokens = needle.split(" ").filter(Boolean);
+    return tokens.length > 0 && tokens.every((t) => dn.includes(t));
+  }
+
+  async function pollForSearchRows(timeoutMs = 2500, expectedQuery = "") {
     const deadline = Date.now() + timeoutMs;
+    const needle = normalizeMatchText(expectedQuery);
     while (Date.now() < deadline) {
-      const rows = queryAllRows();
-      if (rows.length > 0) return rows;
       if (hasNoResultsText()) return [];
-      await sleep(200);
+      const rows = queryAllRows();
+      if (rows.length > 0) {
+        if (!needle) return rows;
+        // Wait until at least one visible row matches the requested recipient
+        // so stale pre-search sidebar rows are never returned prematurely.
+        const matching = rows.filter((r) => rowMatchesExpectedQuery(r, needle));
+        if (matching.length > 0) return rows;
+      }
+      await sleep(150);
     }
-    return queryAllRows();
+    if (hasNoResultsText()) return [];
+    const finalRows = queryAllRows();
+    if (!needle) return finalRows;
+    // Fail closed if the expected recipient never appeared among search results.
+    return finalRows.filter((r) => rowMatchesExpectedQuery(r, needle));
   }
 
   function extractRowInfo(row, idx) {
     const titleEl = queryFirst(SELECTORS.chatTitle, row);
-    const displayName = (titleEl?.getAttribute("title") || titleEl?.textContent || "").trim();
-    if (!displayName) return null;
-    const rawText = (row.innerText || "").replace(/\s+/g, " ").trim();
+    const rawDisplayName = (titleEl?.getAttribute("title") || titleEl?.textContent || "")
+      .normalize("NFKC")
+      .replace(INVISIBLE_UNICODE_RE, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!rawDisplayName) return null;
+    const displayName = rawDisplayName;
+    const rawText = (row.innerText || "")
+      .normalize("NFKC")
+      .replace(INVISIBLE_UNICODE_RE, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     const snippet = rawText.startsWith(displayName)
       ? rawText.slice(displayName.length).trim().slice(0, 140)
       : rawText.slice(0, 140);
     // Keep the row token stable when a new message changes the preview. The
     // position still distinguishes same-name rows within this search snapshot;
     // duplicate names also require the preview match at dispatch time below.
-    const fingerprintInput = displayName.toLowerCase();
+    const fingerprintInput = normalizeMatchText(displayName);
     let fingerprint = 2166136261;
     for (let i = 0; i < fingerprintInput.length; i++) {
       fingerprint ^= fingerprintInput.charCodeAt(i);
@@ -296,7 +349,7 @@
       await clearSidebarSearch(box);
       setEditableText(box, String(query || "").slice(0, 60));
 
-      const rows = await pollForSearchRows(2500);
+      const rows = await pollForSearchRows(2500, query);
       const chats = [];
       const capped = Math.max(1, Math.min(Number(limit) || 6, 8));
       for (let i = 0; i < rows.length && chats.length < capped; i++) {
@@ -333,14 +386,15 @@
     }
     setEditableText(box, searchQuery);
 
-    const rows = await pollForSearchRows(2500);
+    const rows = await pollForSearchRows(2500, targetName);
     let targetRow = null;
     const namedRows = [];
+    const targetNorm = normalizeMatchText(targetName);
     for (const row of rows) {
       const titleEl = queryFirst(SELECTORS.chatTitle, row);
-      const dn = (titleEl?.getAttribute("title") || titleEl?.textContent || "").trim();
+      const dnNorm = normalizeMatchText(titleEl?.getAttribute("title") || titleEl?.textContent || "");
       const info = extractRowInfo(row, rows.indexOf(row));
-      if (dn.toLowerCase() === targetName.toLowerCase()) {
+      if (dnNorm === targetNorm) {
         namedRows.push({ row, info });
       }
     }
@@ -368,13 +422,13 @@
       await sleep(200);
       activeTitle = getActiveHeaderTitleText();
       compose = queryFirst(SELECTORS.composeBox);
-      if (activeTitle && activeTitle.toLowerCase() === targetName.toLowerCase() && compose) {
+      if (normalizeMatchText(activeTitle) && normalizeMatchText(activeTitle) === targetNorm && compose) {
         break;
       }
     }
 
     // DOM TOCTOU verification: confirm active chat header matches expectedDisplayName BEFORE typing
-    if (!activeTitle || activeTitle.toLowerCase() !== targetName.toLowerCase()) {
+    if (!normalizeMatchText(activeTitle) || normalizeMatchText(activeTitle) !== targetNorm) {
       return {
         ok: false,
         error: `DOM TOCTOU abort: active chat header '${activeTitle}' != expected '${targetName}'.`,

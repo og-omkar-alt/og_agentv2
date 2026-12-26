@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
 )
@@ -90,7 +91,7 @@ class ConfirmDialog(QDialog):
         self.setObjectName("ConfirmDialog")
         self.setWindowTitle("Local OS Agent — Approval Required")
         self.setWindowFlags(_DIALOG_FLAGS)
-        self.setFixedWidth(360)
+        self.setFixedWidth(440)
         self.setStyleSheet(DARK_QSS)
 
         self._remaining = max(1, int(round(prompt.timeout_sec)))
@@ -109,10 +110,14 @@ class ConfirmDialog(QDialog):
         action_lbl.setWordWrap(True)
         layout.addWidget(action_lbl)
 
-        reason_lbl = QLabel(prompt.reason)
-        reason_lbl.setProperty("class", "Muted")
-        reason_lbl.setWordWrap(True)
-        layout.addWidget(reason_lbl)
+        # Scrollable read-only envelope view: NEVER truncates review content.
+        self._envelope_view = QPlainTextEdit()
+        self._envelope_view.setReadOnly(True)
+        self._envelope_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._envelope_view.setPlainText(prompt.reason)
+        self._envelope_view.setMinimumHeight(140)
+        self._envelope_view.setMaximumHeight(320)
+        layout.addWidget(self._envelope_view)
 
         meta_lbl = QLabel(f"Effect: {prompt.effect}  |  Auto-deny in {self._remaining}s")
         meta_lbl.setProperty("class", "Mono")

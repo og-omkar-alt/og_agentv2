@@ -275,7 +275,7 @@ def build_youtube_to_whatsapp_steps(
         StepDef("wa_open", "WhatsApp opened", "browser_bridge", _open_and_search_wa, depends_on=("yt_url",), max_retries=0, timeout_sec=max(float(browser_timeout_sec) + 5.0, 40.0)),
         StepDef("wa_contact", "Contact verified", "browser_bridge", _verify_contact, depends_on=("wa_open",), timeout_sec=5.0),
         StepDef("wa_compose", "Message composed and verified", "browser_bridge", _fill_and_verify,
-                depends_on=("wa_contact",), requires_authorization=True, timeout_sec=compose_timeout_sec),
+                depends_on=("wa_contact",), timeout_sec=compose_timeout_sec),
     ]
 
 
@@ -292,7 +292,6 @@ def run_youtube_to_whatsapp(
     message_prefix: str = "",
     original_user_prompt: str = "",
     used_llm: bool = False,
-    authorized: bool = False,
     runner: DynamicWorkflowRunner | None = None,
     cancel_event: threading.Event | None = None,
     browser_timeout_sec: float = 35.0,
@@ -319,5 +318,4 @@ def run_youtube_to_whatsapp(
         instruction=f"Search YouTube for '{topic}' and send link to '{contact_name}' on WhatsApp",
         steps=steps,
         cancel_event=cancel_event,
-        authorized_external_side_effects=authorized,
     )

@@ -137,6 +137,7 @@ class AgentDaemon:
             planner_endpoint=self.settings.llm_router.endpoint, planner_model=self.settings.llm_router.model,
             planner_timeout=self.settings.llm_router.timeout_sec + 10.0,
             local_finder=self.local_finder,
+            desktop_apps=self.desktop_apps,
         )
         self.llm_router = LocalLLMRouter(
             settings=self.settings.llm_router,
@@ -339,7 +340,6 @@ class AgentDaemon:
             position=position,
             original_user_prompt=original_user_prompt,
             used_llm=used_llm,
-            authorized=True,
             runner=self.dynamic_workflow_runner,
             cancel_event=cancel_event,
             browser_timeout_sec=self.settings.browser_bridge.request_timeout_sec,
@@ -382,6 +382,8 @@ class AgentDaemon:
                 "  workflows             - List loaded workflows/*.yaml and any schema errors\n"
                 "  run <id> [--shadow]   - Run a deterministic YAML workflow\n"
                 "  status                - Show active modes, hook counters, index & Phase 3 status\n"
+                "  bridge-ping           - Send Native Messaging ping to connected browser extension\n"
+                "  chatgpt-readonly-check- Read-only ChatGPT identity & DOM selector check\n"
                 "  logs [n]              - Show last n audit log entries (default 10)\n"
                 "  test-ask              - Test PolicyEngine ASK flow\n"
                 "  test-deny             - Test PolicyEngine DENY flow\n"
@@ -543,25 +545,52 @@ class AgentDaemon:
             return "\n".join(lines)
 
         if cmd == "open-file" and args:
-            return self.local_finder.open_file(" ".join(args).strip()).message
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.open_file", "params": {"path": " ".join(args).strip()}},
+                used_llm=False,
+            )
+            return gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
 
         if cmd == "open-folder" and args:
-            return self.local_finder.open_folder(" ".join(args).strip()).message
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.open_folder", "params": {"path": " ".join(args).strip()}},
+                used_llm=False,
+            )
+            return gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
 
         if cmd == "open-app" and args:
-            return self.desktop_apps.open_app(args[0], args=args[1:] or None).message
+            params = {"app_name": args[0]}
+            if len(args) > 1:
+                params["arg"] = " ".join(args[1:])
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.open_app", "params": params},
+                used_llm=False,
+            )
+            return gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
 
         if cmd == "open-code" and args:
-            return self.desktop_apps.open_vscode_project(" ".join(args).strip()).message
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.open_app", "params": {"app_name": "vscode", "arg": " ".join(args).strip()}},
+                used_llm=False,
+            )
+            return gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
 
         if cmd == "windows":
-            wins = self.desktop_apps.list_windows()
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.list_windows", "params": {}},
+                used_llm=False,
+            )
+            wins = gw.get("results", []) if isinstance(gw.get("results"), list) else []
             if not wins:
                 return "No visible windows detected."
-            return "\n".join(f"- {w.title}" for w in wins[:25])
+            return "\n".join(f"- {w['title']}" for w in wins[:25])
 
         if cmd == "focus" and args:
-            return self.desktop_apps.focus_window(" ".join(args).strip()).message
+            gw = self.boundary_gateway.execute(
+                {"operation": "desktop.focus_window", "params": {"title_substring": " ".join(args).strip()}},
+                used_llm=False,
+            )
+            return gw.get("results", {}).get("message", "") if isinstance(gw.get("results"), dict) else str(gw.get("results"))
 
         if cmd == "ask" and args:
             prompt = " ".join(args)
@@ -762,6 +791,16 @@ class AgentDaemon:
                 f"WhatsApp(ASK/Draft)={wa['contacts_count']} contact(s)\n"
                 f"Browser Bridge: enabled={bb['enabled']}, connected={bb['connected']}, port={bb['port']}"
             )
+
+        if cmd == "bridge-ping":
+            ok, detail = self.browser_bridge.ping()
+            if ok:
+                return "Browser bridge ping: PONG"
+            return f"Browser bridge ping: FAILED — {detail}"
+
+        if cmd == "chatgpt-readonly-check":
+            _ok, report = self.browser_bridge.chatgpt_readonly_check()
+            return report
 
         if cmd == "logs":
             limit = int(args[0]) if args and args[0].isdigit() else 10
